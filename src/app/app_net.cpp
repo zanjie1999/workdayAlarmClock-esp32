@@ -369,8 +369,13 @@ static HttpStream *stream_open(const char *method, const String &url, const Stri
             req += "\r\n";
         }
         req += "\r\n";
-        s->c->print(req);
-        if (body.length()) s->c->print(body);
+        // 诊断：print 返回实际写入字节数，< 总长说明 lwIP 写失败（请求根本没发出去）
+        size_t wreq = s->c->print(req);
+        size_t wbody = body.length() ? s->c->print(body) : 0;
+        if (wreq + wbody < req.length() + body.length()) {
+            ALOG("net", "请求写入不完整 %u/%uB %s:%u（lwIP 发送缓冲失败）", (unsigned)(wreq + wbody),
+                 (unsigned)(req.length() + body.length()), host.c_str(), (unsigned)port);
+        }
 
         String line;
         if (!read_line(s->c, &line, timeout_ms) || !line.startsWith("HTTP/")) {
@@ -491,7 +496,7 @@ static bool collect(HttpStream *s, char *dst, size_t cap, size_t *out_len)
 // 歌单 n=50 <12KB），S3 走 PSRAM 原逻辑不受影响。
 static SemaphoreHandle_t s_nb_mu = nullptr;
 static char *s_nb = nullptr;
-constexpr size_t kNbCap = 24 * 1024;
+constexpr size_t kNbCap = 16 * 1024;  // 各请求上限 12KB，16KB 够用，省 8KB 给 lwIP
 
 void netbuf_boot(void)
 {
@@ -522,6 +527,8 @@ static void netbuf_release(void)
 
 bool http_get_str(const String &url, const String &cookie, String *out, int retries)
 {
+    // 重试次数由调用方决定（节假日 0/天气 0/歌单 2），与 S3 行为一致；
+    // 之前 C3 强行拉到 4 次重试只会对着连不上的远端刷日志，修不好远端
     for (int attempt = 0; attempt <= retries; attempt++) {
         int status = 0;
         HttpStream *s = http_stream_open(url, cookie, &status);
@@ -545,7 +552,7 @@ bool http_get_str(const String &url, const String &cookie, String *out, int retr
         }
         if (attempt < retries) {
             ALOG("net", "请求失败，重试 %d/%d: %s", attempt + 1, retries, url.c_str());
-            vTaskDelay(pdMS_TO_TICKS(600));
+            vTaskDelay(pdMS_TO_TICKS(1000 << attempt));  // 变步长退避 1/2/4/8/16s
         }
     }
     ALOG("net", "请求最终失败: %s", url.c_str());
@@ -555,6 +562,9 @@ bool http_get_str(const String &url, const String &cookie, String *out, int retr
 bool http_post_form(const String &url, const String &form, const String &cookie, String *out,
                     int retries)
 {
+#if WAC_HEADLESS
+    retries = (retries < 4) ? 4 : retries;
+#endif
     for (int attempt = 0; attempt <= retries; attempt++) {
         int status = 0;
         HttpStream *s = stream_open("POST", url, cookie, form,
@@ -580,7 +590,7 @@ bool http_post_form(const String &url, const String &form, const String &cookie,
         }
         if (attempt < retries) {
             ALOG("net", "POST 失败，重试 %d/%d", attempt + 1, retries);
-            vTaskDelay(pdMS_TO_TICKS(600));
+            vTaskDelay(pdMS_TO_TICKS(1000 << attempt));
         }
     }
     ALOG("net", "POST 最终失败: %s (free=%u maxblk=%u)", url.c_str(), (unsigned)ESP.getFreeHeap(),
@@ -620,7 +630,7 @@ char *http_get_ps(const String &url, const String &cookie, size_t cap, size_t *o
             }
             netbuf_release();
         }
-        if (attempt < retries) vTaskDelay(pdMS_TO_TICKS(600));
+        if (attempt < retries) vTaskDelay(pdMS_TO_TICKS(1500));
     }
     return nullptr;
 }
@@ -668,6 +678,9 @@ bool http_get_str(const String &url, const String &cookie, String *out, int retr
 bool http_post_form(const String &url, const String &form, const String &cookie, String *out,
                     int retries)
 {
+#if WAC_HEADLESS
+    retries = (retries < 4) ? 4 : retries;
+#endif
     for (int attempt = 0; attempt <= retries; attempt++) {
         int status = 0;
         HttpStream *s = stream_open("POST", url, cookie, form,

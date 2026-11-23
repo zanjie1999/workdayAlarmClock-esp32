@@ -6,6 +6,8 @@
 
 #if WAC_HEADLESS
 #include "headless/weblog.h"  // headless 构建的日志查看入口（GET /log）
+#elif WAC_NO_UI
+// 无屏 S3：没有 LVGL（配网横幅走下面的空实现），也没有 /log 重定向（Serial 直出）
 #else
 #include <lvgl.h>
 #include "../ui_port/ui/ui_font.h"
@@ -19,7 +21,7 @@
 #include "../web/web_extra.h"
 #include "../web/webui.h"
 
-#if !WAC_HEADLESS
+#if !WAC_NO_UI
 // ---------------------------------------------------------------- 首配提示屏
 //
 // 修"第一次启动没配网时屏幕是雪花"：雪花 = 面板初始化后从未刷过一帧的 RAM
@@ -71,7 +73,7 @@ static void prov_hide_banner(void)
     lv_refr_now(NULL);
 }
 #else
-// headless 无屏：提示卡不存在，空实现保持 prov_ap_run 的调用点不变
+// 无屏构建（C3 / 无屏 S3）：提示卡不存在，空实现保持 prov_ap_run 的调用点不变
 static inline void prov_show_banner(void) {}
 static inline void prov_hide_banner(void) {}
 #endif
@@ -180,7 +182,7 @@ bool prov_ap_run(uint32_t timeout_ms)
     const uint32_t t0 = millis();
     while (timeout_ms == 0 || millis() - t0 < timeout_ms) {
         delay(20);
-#if !WAC_HEADLESS
+#if !WAC_NO_UI
         lv_timer_handler();  // 配网页面照常工作，屏幕持续刷新
 #endif
     }

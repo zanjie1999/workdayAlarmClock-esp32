@@ -11,6 +11,7 @@
 #include "keys_c3.h"
 
 #include <Arduino.h>
+#include <WiFi.h>
 #include <esp_heap_caps.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
@@ -18,6 +19,7 @@
 #include "../app/player.h"
 #include "../board_config.h"
 #include "../n32_link.h"
+#include "../pcm_out.h"
 
 namespace {
 
@@ -120,26 +122,33 @@ void poll_gpio(void)
     }
 }
 
-// 电池候选脚复测：GPIO0/4（低阻抗分压嫌疑——浮空/下拉读数几乎一样）。
-// 真"电池分压脚"的读数会随充电缓慢漂移，悬空脚永远乱跳或贴 0，据此定案。
-// 顺带打堆遥测（free/maxblk），观察碎片化是瞬时还是持续
+// 堆/RSSI/PCM/解码速率遥测（30s 一行）：解码速率% = 已解码毫秒增量 / 实际秒数
+// <100% = 解码跟不上实时（C3 单核跑 44.1k helix 的已知短板）
 void poll_battery(void)
 {
     if (millis() - s_bat_last < BAT_LOG_MS) return;
     s_bat_last = millis();
-    const int pins[2] = {0, 4};
-    char b[128];
-    int o = snprintf(b, sizeof(b), "[bat ] 复测:");
-    for (int i = 0; i < 2; i++) {
-        uint32_t sum = 0;
-        for (int j = 0; j < 8; j++) sum += analogRead(pins[i]);
-        o += snprintf(b + o, sizeof(b) - o, " GPIO%d=%umV", pins[i],
-                      (unsigned)((sum / 8) * 3300 / 4095));
+    static uint32_t s_last_pos_ms = 0, s_last_wall = 0;
+    const uint32_t wall = millis();
+    const uint32_t pos = player_pos_ms_atomic();
+    int ring = -1, pmin = 0, pmax = 0;
+    pcm_out_debug(&ring, &pmin, &pmax);
+    char b[160];
+    snprintf(b, sizeof(b), "[dbg ] 环=%d 样本 PCM幅度[%d..%d]",
+             ring, pmin, pmax);
+    if (s_last_wall && wall > s_last_wall) {
+        const uint32_t dw = wall - s_last_wall;
+        const uint32_t dp = (pos >= s_last_pos_ms) ? (pos - s_last_pos_ms) : 0;
+        snprintf(b + strlen(b), sizeof(b) - strlen(b), " 解码%lu%%",
+                 (unsigned long)(dp * 100 / dw));
     }
-    o += snprintf(b + o, sizeof(b) - o, " | 堆 free=%u maxblk=%u",
-                  (unsigned)ESP.getFreeHeap(),
-                  (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
+    snprintf(b + strlen(b), sizeof(b) - strlen(b), " 堆 free=%u maxblk=%u RSSI=%d",
+             (unsigned)ESP.getFreeHeap(),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT),
+             (int)WiFi.RSSI());
     Serial.println(b);
+    s_last_pos_ms = pos;
+    s_last_wall = wall;
 }
 
 void keys_task(void *)

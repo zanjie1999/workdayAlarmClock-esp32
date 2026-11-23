@@ -244,17 +244,34 @@ static void apply_volume(int v, bool notify)
     ALOG("player", "音量 %d", v);
 }
 
-// N32 硬件音量只有 0~6 档：volp/volm/按键每次精确走一档。
-// 0-100 只是协议与 UI 的表示（档中心值 0/17/33/50/67/83/100），反算要保证
-// apply_volume 再映射回同一档：hw=(v*6+50)/100，v=(hw*100+3)/6。
+// 绝对档位写入（按键步进用）：N32 侧写实际档位并反算百分比，player 侧的
+// 显示/事件统一走 apply_volume 的 0~100 语义。
+static void apply_volume_hw(int hw, bool notify)
+{
+    if (hw < 0) hw = 0;
+    if (hw > n32_hw_vol_max()) hw = n32_hw_vol_max();
+    n32_set_volume_hw((uint8_t)hw);
+    apply_volume(n32_volume_pct(), notify);  // 显示/事件仍是 0~100
+}
+
+// 按键/volp/volm 的音量步进：两块板 0x14 的实际量程不一样（One 0~6 硬件档、
+// 手表 0~255 线性），0-100 只是协议与 UI 的表示，步进走"实际档位"。
 static void vol_step_hw(int dir)
 {
+#if WAC_HEADLESS
+    // 手表：0x14 ±25（= 显示的 ±10%），不经过百分比来回取整
+    const int hw = ((player_vol() * 255 + 50) / 100) + dir * 25;
+    apply_volume_hw(hw, true);
+#else
+    // One：精确 ±1 档。档中心值 0/17/33/50/67/83/100，反算要保证
+    // apply_volume 再映射回同一档：hw=(v*6+50)/100，v=(hw*100+3)/6。
     const int v = player_vol();
     int hw = (v * 6 + 50) / 100;
     hw += dir;
     if (hw < 0) hw = 0;
     if (hw > 6) hw = 6;
     apply_volume((hw * 100 + 3) / 6, true);
+#endif
 }
 
 static bool looks_like_source(const String &v)
@@ -1162,6 +1179,8 @@ void player_begin()
     pcm_out_begin();
     n32_init();
 
+    // MP3 解码器不再开机预分配：等首曲在 stream_track 里按需 new（实验：自由分配）
+
     int v = 50;
     if (g_cfg_mu) {
         CfgLock lk;
@@ -1174,8 +1193,8 @@ void player_begin()
     }
     n32_set_volume((uint8_t)(v < 0 ? 0 : (v > 100 ? 100 : v)));
 
-    xTaskCreatePinnedToCore(ctrl_task, "player_ctl", 7168, nullptr, 4, nullptr, 1);
-    xTaskCreatePinnedToCore(stream_task, "player_io", 6144, nullptr, 3, nullptr, 1);
+    xTaskCreatePinnedToCore(ctrl_task, "player_ctl", 7168, nullptr, AUDIO_PRIO_PUMP, nullptr, 1);
+    xTaskCreatePinnedToCore(stream_task, "player_io", 6144, nullptr, AUDIO_PRIO_DECODE, nullptr, 1);
     ALOG("player", "已启动，默认音量 %d", v);
 }
 
@@ -1351,4 +1370,9 @@ void player_skip_alarm_add(int delta)
     }
     s_skip_alarm += delta;
     if (s_skip_alarm > 999) s_skip_alarm = 999;
+}
+
+uint32_t player_pos_ms_atomic(void)
+{
+    return s_pos_ms.load();  // 已解码毫秒（原子）：诊断解码速率用
 }

@@ -256,6 +256,10 @@ static bool read_reg_locked(uint8_t addr, uint8_t len, uint8_t *out,
 
 extern "C" {
 
+#if WAC_HEADLESS
+static void n32_volume_probe(void);  // 手表：音量探查 + 原厂提示音直灌（定义在文件后部）
+#endif
+
 bool n32_init(void)
 {
     if (s_inited) return true;
@@ -307,8 +311,37 @@ bool n32_init(void)
                   PIN_N32_TX, PIN_N32_RX, (unsigned)s_baud);
 
     n32_selftest();
+#if WAC_HEADLESS
+    n32_volume_probe();  // 手表：音量寄存器探查 + 原厂提示音直灌测试
+#endif
     return true;
 }
+
+#if WAC_HEADLESS
+static bool write_audio_chunk_locked(const uint8_t *data, size_t len, uint8_t &accepted);
+
+// ---------------------------------------------------------------- 音量/发声探查
+//
+// 背景：教育固件 read_volume = uart_read(0x12, 1)[3]——手表 N32 的音量寄存器
+// 是 0x12（One 是 0x14），且教育固件从不写音量。我们的固件只写过 0x14，
+// 0x12 从未碰过 → 扬声器可能一直是出厂静音 = "没声音"。
+// 同时把原厂 alert.dat 原样灌进 0x15（教育固件 play() 同款：整个 WAV 含头，
+// 200B 分块），ACK 节奏就是 N32 消费速率的测量值。
+static void n32_volume_probe(void)
+{
+    if (xSemaphoreTake(s_mutex, pdMS_TO_TICKS(500)) != pdTRUE) return;
+
+    // 只读探查：0x12 是教育固件的音量读取寄存器（当前 9），0x14 是可写音量
+    //（0~255 实测）。真实音量由 player_begin 的 n32_set_volume() 设置，
+    // 这里不再写值/播提示音（boot 哔声已验证链路，正式版静默启动）。
+    uint8_t v12 = 0, v14 = 0;
+    bool r12 = read_reg_locked(0x12, 1, &v12, N32_READ_TIMEOUT_MS);
+    bool r14 = read_reg_locked(0x14, 1, &v14, N32_READ_TIMEOUT_MS);
+    Serial.printf("[n32] 音量读数: 0x12=%u(%s) 0x14=%u(%s)\n",
+                  v12, r12 ? "ok" : "无应答", v14, r14 ? "ok" : "无应答");
+    xSemaphoreGive(s_mutex);
+}
+#endif
 
 // 诊断用裸读寄存器（带互斥；len<=64）
 bool n32_read_reg(uint8_t addr, uint8_t len, uint8_t *out)
@@ -347,23 +380,67 @@ bool n32_write_led(const uint8_t *cols5)
     return ok;
 }
 
+// ---- 音量：显示层统一 0~100 百分比，0x14 的实际量程两块板不一样 ----
+// One（参考工程实测）：0~6 硬件档共 7 档；手表（C3 实测 写255回读255）：0~255 线性。
+// 写 0x14 的所有入口（百分比/绝对档位/起播重配）必须共用同一组映射——之前
+// 起播重配里写死 0~6 档映射，手表上会把 set_volume 刚写的 128 踩成 3/255
+// ≈ 静音（boot 哔声有声、mp3 无声的元凶）。
+// 不要用软件压音量：8bit 直出的量化噪声是绝对电平，往下压只会掉 SNR。
+static uint8_t pct_to_hw(uint8_t pct)
+{
+#if WAC_HEADLESS
+    return (uint8_t)(((uint16_t)pct * 255 + 50) / 100);
+#else
+    return (uint8_t)(((uint16_t)pct * 6 + 50) / 100);
+#endif
+}
+
+static uint8_t hw_to_pct(uint8_t hw)
+{
+#if WAC_HEADLESS
+    return (uint8_t)(((uint16_t)hw * 100 + 127) / 255);
+#else
+    return (uint8_t)(((uint16_t)hw * 100 + 3) / 6);
+#endif
+}
+
+uint8_t n32_hw_vol_max(void)
+{
+#if WAC_HEADLESS
+    return 255;
+#else
+    return 6;
+#endif
+}
+
 bool n32_set_volume(uint8_t percent)
 {
     if (!s_inited) return false;
     if (percent > 100) percent = 100;
     s_volume_pct = percent;
 
-    // ✅ 参考工程实测：这颗 N32 的 0x14 是 0~6 硬件档，不是 0~100。
-    // 直接塞 0~100 会被 N32 一律 clamp 到最大档——"怎么调音量都没变化"。
-    // 0=静音、6=最大，四舍五入映射。不要用软件压音量：8bit 直出的量化
-    // 噪声是绝对电平，软件往下压只会掉 SNR。
-    const uint8_t hardware_volume = (uint8_t)(((uint16_t)percent * 6 + 50) / 100);
-
+    const uint8_t hardware_volume = pct_to_hw(percent);
     if (xSemaphoreTake(s_mutex, pdMS_TO_TICKS(200)) != pdTRUE) return false;
     bool ok = write_reg_locked(0x14, &hardware_volume, 1, N32_ACK_TIMEOUT_MS) >= 0;
     xSemaphoreGive(s_mutex);
     return ok;
 }
+
+// 绝对档位写入（按键步进用）：直接写本板 0x14 的实际值，显示用的百分比同步反算
+bool n32_set_volume_hw(uint8_t hw)
+{
+    if (!s_inited) return false;
+    const uint8_t max_hw = n32_hw_vol_max();
+    if (hw > max_hw) hw = max_hw;
+    s_volume_pct = hw_to_pct(hw);
+
+    if (xSemaphoreTake(s_mutex, pdMS_TO_TICKS(200)) != pdTRUE) return false;
+    bool ok = write_reg_locked(0x14, &hw, 1, N32_ACK_TIMEOUT_MS) >= 0;
+    xSemaphoreGive(s_mutex);
+    return ok;
+}
+
+uint8_t n32_volume_pct(void) { return s_volume_pct; }
 
 bool n32_set_record(bool on)
 {
@@ -461,7 +538,10 @@ static bool write_audio_chunk_locked(const uint8_t *data, size_t len, uint8_t &a
 // 采样率必须和喂进来的 PCM 一致，N32 按头里的字段配置播放通路。
 static bool send_wav_header_locked(void)
 {
-    uint8_t h[44] = {};
+    // 教育固件同款 46 字节头（alert.dat 实测逐字节对照）：fmt 块 18B（含
+    // cbSize=0 扩展）。44B/16B fmt 的头在手表 N32 上无声（0x14 音量修复后
+    // boot 提示音有声、mp3 无声的唯一剩余差异就是头格式）。
+    uint8_t h[46] = {};
     const uint32_t rate = (uint32_t)N32_SAMPLE_RATE;
     auto put16 = [&h](int off, uint16_t v) {
         h[off] = (uint8_t)(v & 0xFF);
@@ -477,15 +557,16 @@ static bool send_wav_header_locked(void)
     put32(4, 0xFFFFFFFFu);
     memcpy(h + 8, "WAVE", 4);
     memcpy(h + 12, "fmt ", 4);
-    put32(16, 16);        // fmt 块长度
+    put32(16, 18);        // fmt 块长度 18（教育固件同款，含 cbSize 扩展）
     put16(20, 1);         // PCM
     put16(22, 1);         // 单声道
     put32(24, rate);      // 采样率
     put32(28, rate);      // 字节率 = rate * 1ch * 1byte
     put16(32, 1);         // block align
     put16(34, 8);         // 8 bit
-    memcpy(h + 36, "data", 4);
-    put32(40, 0xFFFFFFFFu);
+    put16(36, 0);         // cbSize = 0
+    memcpy(h + 38, "data", 4);
+    put32(42, 0xFFFFFFFFu);
 
     // 头也要等应答、按"已接收字节数"分段投递：截断的头会让 N32 按错误格式播整段
     size_t sent = 0;
@@ -518,8 +599,9 @@ static bool configure_output_locked(void)
         if (gap < 400) vTaskDelay(pdMS_TO_TICKS(400 - gap));
     }
 
-    // 1) 音量：0~100 -> 0~6 硬件档。写失败不致命（不同固件对 0x14 应答格式有差异）
-    uint8_t hw_vol = (uint8_t)(((uint16_t)s_volume_pct * 6 + 50) / 100);
+    // 1) 音量：与 n32_set_volume 同一映射重放当前音量（之前写死 0~6 档映射，
+    //    手表 0~255 量程上等于把音量踩成 3/255 ≈ 静音）。写失败不致命。
+    uint8_t hw_vol = pct_to_hw(s_volume_pct);
     if (write_reg_locked(0x14, &hw_vol, 1, N32_ACK_TIMEOUT_MS) < 0) {
         static int vol_warn = 0;
         if (vol_warn++ < 3)

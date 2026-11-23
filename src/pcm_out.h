@@ -12,11 +12,24 @@
 #include <stdint.h>
 #include <stddef.h>
 
+// ---------------- 音频链任务优先级 ----------------
+// 音频链任务（pcm_out/player_ctl/player_io/alarm）钉核 1；C3 单核下绑核参数被
+// IDF 忽略，所有任务同核。要求音频链整体高于另一核的全部应用任务：
+// 核 0 上最高的是 80 口 httpd(IDLE+5)，其次 8080 web(4)，所以音频链从 6 起步。
+// 泵/控制放最高档：泵每 25ms 必须发一块 200B（墙钟实时），控制要能立刻
+// 打断解码做急停/切歌；解码与闹钟低一档（闹钟的 TLS 握手与解码同级轮转）。
+#define AUDIO_PRIO_PUMP   7  // pcm_out 泵 + player_ctl
+#define AUDIO_PRIO_DECODE 6  // player_io（解码）+ alarm
+
 #ifdef __cplusplus
 extern "C" {
 #endif
 
 bool pcm_out_begin(void);
+
+// 诊断：环形缓冲水位 + 最近一块解码 PCM 的幅度范围（min/max，int16 全量程 ±32768）
+// 静音数据特征：min≈max≈0（int16）——用于区分"解码坏了"还是"N32 通路问题"
+void pcm_out_debug(int *ring_samples, int *pcm_min, int *pcm_max);
 
 // 设置输入格式（同一时刻只有一路在推流，切换时调这个）
 void pcm_out_set_format(uint32_t rate, uint8_t channels);

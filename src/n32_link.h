@@ -29,9 +29,16 @@ extern "C" {
 
 bool n32_init(void);
 
-// 音量 0..100（内部映射成 N32 的 0~6 硬件档，✅ 参考工程实测：
-// 直接塞 0~100 会被一律 clamp 到最大档）
+// ---- 音量：显示层统一 0~100 百分比，0x14 的实际量程两块板不一样 ----
+// One 0~6 硬件档共 7 档（✅ 参考工程实测：直接塞 0~100 会被一律 clamp 到最大档）；
+// 手表 C3 0~255 线性（实测 写255回读255）。
+//   set_volume(百分比)  ：配置恢复/web/状态用，内部映射到本板量程；
+//   set_volume_hw(档位) ：按键步进用，直接写本板实际档位，百分比状态同步反算
+//                         （显示仍是 0~100，n32_volume_pct() 取）。
+uint8_t n32_hw_vol_max(void);   // 本板 0x14 档位上限（One 6 / 手表 255）
 bool n32_set_volume(uint8_t percent);
+bool n32_set_volume_hw(uint8_t hw);
+uint8_t n32_volume_pct(void);   // 当前音量显示百分比（绝对档位写入后也准确）
 
 // 读按键：返回 A/B 的原始字节（高电平有效，按下该位为 1；参考工程 config.h 同款）
 bool n32_read_keys(uint8_t *ab_raw);

@@ -17,7 +17,7 @@ namespace {
 HardwareSerial s_console(0);
 bool s_console_up = false;
 
-constexpr size_t kRingSize = 4096;  // C3 内存紧张（free 仅 ~100KB），日志环不贪
+constexpr size_t kRingSize = 2048;  // C3 内存紧张（free 仅 ~40KB），日志环不贪
 char s_ring[kRingSize];
 uint32_t s_wpos = 0;    // 下一个写位置
 uint32_t s_total = 0;   // 累计写入（含被覆盖的）

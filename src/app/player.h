@@ -89,3 +89,4 @@ uint32_t player_start_unix();      // 会话开始播放的 unix 时间戳，0 =
 // 跳过 N 次闹钟（skipAlarm，语义同 Go：闹钟触发时先扣次数）
 int player_skip_alarm();
 void player_skip_alarm_add(int delta);  // delta<0 表示清零
+uint32_t player_pos_ms_atomic();        // 已解码毫秒（原子读）：诊断解码速率

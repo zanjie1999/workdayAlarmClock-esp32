@@ -5,8 +5,11 @@
 //
 // WAC_HEADLESS=1（env:alphapi-c3）编译 AlphaPi 微控制器（ESP32-C3）分支：
 // 无屏无 LVGL，5x5 LED 点阵当"屏幕"，80/8080 web 与播放器/闹钟原样保留。
+//
+// WAC_HEADLESS_S3=1（env:alphapi-s3-headless）编译无屏 ESP32-S3 分支：
+// 硬件与 One 相同（N32 24000Hz/0~6 档音量/PSRAM），只去掉屏幕/LVGL/背光，
+// 按键走 N32 的 L/R/A/B，语义对齐 C3 headless。
 #include <Arduino.h>
-#include <Wire.h>
 #include <esp_heap_caps.h>
 
 #include "app/app_cmd.h"
@@ -19,6 +22,9 @@
 #if WAC_HEADLESS
 // ==================== AlphaPi 微控制器 (C3, headless) ====================
 
+#include <WiFi.h>
+
+#include "app/alarm.h"
 #include "app_bus.h"
 #include "headless/keys_c3.h"
 #include "headless/led_matrix.h"
@@ -32,33 +38,9 @@ void setup()
                   (unsigned)(ESP.getPsramSize() / 1024),
                   (unsigned)(ESP.getFlashChipSize() >> 20));
 
-    // 0) 常驻网络缓冲：此刻堆最干净，24KB 一次到位（C3 碎片化防治的根基）
-    netbuf_boot();
-
-    // 1) 电池分压脚定位：GPIO0~5 浮空扫一遍（必须在 keys_c3_begin 的下拉挂载
-    //      **之前**，否则被 45k 下拉加载读数失真）。GPIO5=ADC2/P1 焊盘，
-    //      ADC2 与 WiFi 互斥只能在 WiFi 启动前读。
-    //      电池电压特征：稳定不动、量级在 分压后 ~1.5-2.1V 或直连 ~3.0-4.2V；
-    //      悬空脚会乱跳或贴 0。从 /log 认出来后 -DBATTERY_ADC_PIN=n 固定。
-    analogReadResolution(12);
-    for (int pin = 0; pin <= 5; pin++) {
-        uint32_t sum = 0;
-        for (int i = 0; i < 16; i++) { sum += analogRead(pin); delay(2); }
-        Serial.printf("[bat ] GPIO%d raw=%u ~%umV%s\n", pin, (unsigned)(sum / 16),
-                      (unsigned)((sum / 16) * 3300 / 4095), pin == 5 ? " (ADC2,仅开机可读)" : "");
-    }
-
-    // 1.5) I2C 总线扫描（SDA=6 SCL=7）：确认 SC7A20 加速度计之外，
-    //      有没有电量计之类的芯片（有就直接读芯片，不用 ADC 分压）
-    Wire.begin(6, 7);
-    Serial.println("[i2c ] 设备扫描:");
-    for (uint8_t a = 1; a < 127; a++) {
-        Wire.beginTransmission(a);
-        if (Wire.endTransmission() == 0) {
-            Serial.printf("[i2c ]   0x%02X 应答\n", a);
-        }
-    }
-    Wire.end();  // 暂时不用 I2C，释放总线
+    // 电池/电量监测：GPIO0~5 扫描结论（2026-11-21 夜）——没有分压脚、没有电量计
+    //（I2C 总线仅 0x18 加速度计），battery_percent 维持 -1（web 显示无电量数据）。
+    // 若后续硬件资料给出分压脚，用 -DBATTERY_ADC_PIN=n 接入即可。
 
     // 2) 配置存储：LittleFS 挂载，player_begin 读音量缓存依赖它
     cfg_begin();
@@ -73,6 +55,85 @@ void setup()
     net_begin();
     time_begin();
 
+    // 5) 等 WiFi + NTP，然后**立刻**做节假日查询——TLS 会话 ~35KB 是堆杀手，
+    //    必须赶在 netbuf/解码器等大块常驻内存分配之前用掉（工作日 API 必须
+    //    可用，用户定稿的启动顺序）。超时则跳过（周末规则兜底）。
+    {
+        uint32_t t0 = millis();
+        while (millis() - t0 < 25000) {
+            net_loop();
+            if (WiFi.status() == WL_CONNECTED && time_valid()) break;
+            vTaskDelay(pdMS_TO_TICKS(200));
+        }
+        alarm_begin();
+        alarm_workday_refresh();  // 强制节假日查询（此刻堆最干净）
+        alarm_tick();             // 顺带天气首拉
+    }
+
+    // 6) 大块常驻内存（节假日查询之后才分配）+ web + 播放器
+    netbuf_boot();
+    web_server_start(8080);
+    player_begin();   // 内部会 n32_init + pcm_out_begin + 解码器预分配
+    app_cmd_init();   // 内部会起闹钟
+    Serial.printf("[mem ] free=%u maxblk=%u\n", (unsigned)ESP.getFreeHeap(),
+                  (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
+    Serial.println("[ boot ] ready");
+}
+
+void loop()
+{
+    // 无屏无 LVGL：net_loop/alarm_tick 由 alarm 任务每秒调，这里空转即可
+    vTaskDelay(pdMS_TO_TICKS(1000));
+}
+
+#elif WAC_HEADLESS_S3
+// ==================== 无屏 ESP32-S3（One 硬件 - 屏幕）====================
+//
+// 音频/web/播放器与 One 完全一致（N32 460800、24000Hz、0~6 档音量、PSRAM，
+// 走的就是 One 的那些 #if !WAC_HEADLESS 分支），只是没有屏/LVGL/背光：
+// 不调 display_* / ui_app_init / backlight，loopTask 空转。
+// 按键走 N32 寄存器 0x00 的 L/R/A/B（keys_s3_begin），事件总线没人消费
+// （app_bus_init 不调，weak 默认空回调），player/web 的 POS/VOL 事件自然丢弃。
+#include <WiFi.h>
+
+#include "app/alarm.h"
+#include "headless/keys_n32.h"
+
+void setup()
+{
+    Serial.begin(115200);
+    delay(300);
+    Serial.printf("\n[ boot ] build %s %s\n", __DATE__, __TIME__);
+    Serial.printf("[ boot ] AlphaPi 无屏 S3, psram=%u KB, flash=%u MB\n",
+                  (unsigned)(ESP.getPsramSize() / 1024),
+                  (unsigned)(ESP.getFlashChipSize() >> 20));
+
+    // 1) 配置存储：LittleFS 挂载，player_begin 读音量缓存依赖它
+    cfg_begin();
+
+    // 2) 按键（N32 上的 L/R/A/B）。n32 本体由 player_begin 里的 n32_init 兜底，
+    //    按键任务在 N32 未初始化时轮询拿不到数据，只是空转。
+    keys_s3_begin();
+
+    // 3) 网络（没凭据会进 AP 配网，配好自动重启）
+    net_begin();
+    time_begin();
+
+    // 4) 等 WiFi + NTP，然后立刻做节假日查询（TLS 会话 ~35KB 是堆大户，
+    //    赶在大块常驻内存分配之前用掉）。超时则跳过（周末规则兜底）。
+    {
+        uint32_t t0 = millis();
+        while (millis() - t0 < 25000) {
+            net_loop();
+            if (WiFi.status() == WL_CONNECTED && time_valid()) break;
+            vTaskDelay(pdMS_TO_TICKS(200));
+        }
+        alarm_begin();
+        alarm_workday_refresh();  // 强制节假日查询（此刻堆最干净）
+        alarm_tick();             // 顺带天气首拉
+    }
+
+    // 5) web + 播放器
     web_server_start(8080);
     player_begin();   // 内部会 n32_init + pcm_out_begin
     app_cmd_init();   // 内部会起闹钟
@@ -208,4 +269,4 @@ void loop()
     delay(5);
 }
 
-#endif  // WAC_HEADLESS
+#endif  // WAC_HEADLESS / WAC_HEADLESS_S3 / One

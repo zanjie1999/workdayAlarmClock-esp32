@@ -29,8 +29,8 @@
 #include "../pcm_out.h"
 #include "webdav.h"
 
-#if !WAC_HEADLESS
-#include "../display_st7789.h"  // 仅 /fb 的 MJPEG 推屏用到（headless 不编译）
+#if !WAC_NO_UI
+#include "../display_st7789.h"  // 仅 /fb 的 MJPEG 推屏用到（无屏构建不编译）
 #include "mjpeg.h"
 #endif
 
@@ -487,8 +487,9 @@ void do_aplayinfo(Conn *k, HttpReq *rq, uint32_t t0)
 
 // ---------------------------------------------------------------- /fb
 
-#if WAC_HEADLESS
-// 无屏构建：JPEGDEC 和显示驱动都不编译，/fb 直接返回不支持（/fbinfo 保留，无害）
+#if WAC_NO_UI
+// 无屏构建（C3 / 无屏 S3）：JPEGDEC 和显示驱动都不编译，/fb 直接返回不支持
+// （/fbinfo 保留，无害）
 void do_fb(Conn *k, HttpReq *rq, uint32_t t0)
 {
     http_error(k, 501, "no display");
@@ -650,7 +651,7 @@ void do_fb(Conn *k, HttpReq *rq, uint32_t t0)
          rq->method, rq->path, (int)strlen(boundary), (unsigned)frames, (unsigned)jbytes,
          (unsigned long)(millis() - t0));
 }
-#endif  // !WAC_HEADLESS
+#endif  // !WAC_NO_UI
 
 // ---------------------------------------------------------------- 其它路由
 

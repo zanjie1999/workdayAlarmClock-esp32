@@ -193,10 +193,10 @@ static void json_esc_append(String &out, const String &s)
     }
 }
 
-#if WAC_HEADLESS
-// C3 headless：手表有电池，但分压脚还没实测定位（boot 时有 GPIO0~4 的 ADC 扫描，
-// 见 main.cpp，从 /log 找出读数是电池电压的那个脚后，用 -DBATTERY_ADC_PIN=n 固定）。
-// BATTERY_ADC_PIN 未知时返回 -1（= web 状态页的"无电量数据"，UI 本来就有这个分支）。
+#if WAC_HEADLESS || WAC_HEADLESS_S3
+// headless 无 UI 壳（C3 手表 / 无屏 S3）：电量源都在 ui_port 里（不参与编译），
+// 这里给 web 状态页一个兜底实现。手表有电池但分压脚未实测定位（BATTERY_ADC_PIN
+// 未定义时返回 -1）；无屏 S3 目前没接电量源，同样走 -1 = "无电量数据"。
 #ifndef BATTERY_ADC_PIN
 #define BATTERY_ADC_PIN -1
 #endif

@@ -8,6 +8,7 @@
 #include "app_config.h"
 #include "app_net.h"
 #include "player.h"
+#include "../pcm_out.h"  // AUDIO_PRIO_*（alarm 任务属于音频链，见 pcm_out.h 注释）
 #include "../web/web_weather.h"
 
 static bool s_started = false;
@@ -107,7 +108,8 @@ static bool holiday_query(const String &ymd, long *type, String *name)
     if (!net_connected()) return false;
     String url = String("https://timor.tech/api/holiday/info/") + ymd;
     String resp;
-    if (!http_get_str(url, "", &resp, 2)) {
+    // 只试一次：失败就走周末规则/当天缓存兜底，换日 0000 再试（不重试刷屏）
+    if (!http_get_str(url, "", &resp, 0)) {
         ALOG("alarm", "节假日接口请求失败 %s", ymd.c_str());
         return false;
     }
@@ -247,8 +249,9 @@ void alarm_tick()
     if (hhmm == s_last_hhmm) return;
     s_last_hhmm = hhmm;
 
-    // 出错每分钟重试（刚开机没网 / 时间刚到 2025+ 都走这里），换日也刷一次。
-    // C3 上 TLS 握手是内存大户，失败退避 10 分钟，别和歌曲解析的 TLS 抢堆
+    // 出错重试（刚开机没网 / 时间刚到 2025+ 都走这里），换日也刷一次。
+    // C3 上 TLS 握手是内存大户，失败退避 10 分钟，别和歌曲解析的 TLS 抢堆。
+    // 每轮内部只发一次请求（holiday_query 传 retries=0），不再连发 5 连击刷屏
     if ((s_wd_err || hhmm == "0000") && (int32_t)(millis() - s_wd_next_try) >= 0) {
         workday_refresh();
         if (s_wd_err) s_wd_next_try = millis() + 600000;
@@ -477,6 +480,6 @@ void alarm_begin()
         CfgLock lk;
         ALOG("alarm", "已加载 %u 组闹钟，时区 UTC%+d", (unsigned)g_cfg.alarms.size(), g_cfg.tz);
     }
-    xTaskCreatePinnedToCore(alarm_task, "alarm", 7168, nullptr, 3, nullptr, 1);
+    xTaskCreatePinnedToCore(alarm_task, "alarm", 7168, nullptr, AUDIO_PRIO_DECODE, nullptr, 1);
     ALOG("alarm", "定时任务已启动");
 }

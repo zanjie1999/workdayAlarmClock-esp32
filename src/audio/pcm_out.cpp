@@ -22,10 +22,23 @@
 #include <stdlib.h>
 #include <string.h>
 
-// ✅ 参考工程 alphapi_one_audio_codec.cc：N32 芯片播放时钟固定 24000Hz，
-// 输出必须重采样到 24000（头里也写 24000），8-bit 转换在 n32_write_pcm 里做。
+// 定点重采样开关：只给 C3 用（无 FPU，float/double 全走软浮点，44.1k 输入实测仅
+// ~0.42x 实时）。alphapi-c3 环境在 platformio.ini 里定义 WAC_PCM_FIXED=1；
+// S3（One）有 FPU 不缺性能，不定义、走浮点路径。浮点实现保留作 A/B 对照。
+#ifndef WAC_PCM_FIXED
+#define WAC_PCM_FIXED 0
+#endif
+
+// ✅ One 的 N32 播放时钟固定 24000Hz（参考工程 alphapi_one_audio_codec.cc）。
+// ✅ 手表（C3 板）的 N32 DAC 实测固定 8000Hz：ACK 节奏 43 帧/s × 200B ≈ 8.6KB/s
+// （与 xiaozhi 适配层"积压增速 > 8000 B/s = 播放已冻结"的阈值吻合），
+// 喂 22050/24000 的数据会慢放 2.75 倍变调 → 重采样目标必须是 8000。
+#if WAC_HEADLESS
+#define OUT_RATE 8000
+#else
 #define OUT_RATE 24000
-#define OUT_SAMPLES_PER_MS (OUT_RATE / 1000)      // ~22
+#endif
+#define OUT_SAMPLES_PER_MS (OUT_RATE / 1000)      // 8 @8000Hz
 #if WAC_HEADLESS
 // C3 无 PSRAM：实测启动后 free 仅 ~54KB（WiFi+任务栈吃掉大半），1.5s 环=72KB 必死，
 // 0.75s=36KB 换 TLS/歌单的活路（泵任务优先级最高，稳态环占用仅 ~100ms，够用）
@@ -73,7 +86,11 @@ static uint32_t s_rate = OUT_RATE;
 static uint8_t s_channels = 1;
 
 // 线性重采样状态，只由推流侧修改
+#if WAC_PCM_FIXED
+static uint32_t s_pos_q = 0;   // Q15 相位：0..32767 对应 0..1 个输入样本
+#else
 static double s_pos = 0.0;
+#endif
 static int16_t s_prev = 0;
 static bool s_have_prev = false;
 
@@ -91,14 +108,42 @@ static const float FIR_44K[FIR_TAPS] = {
      0.0287f, -0.0107f, -0.0479f, -0.0624f, -0.0414f,  0.0136f,  0.0865f,  0.1508f,
      0.1828f,  0.1722f,  0.1238f,  0.0573f, -0.0065f, -0.0477f, -0.0551f, -0.0314f,
 };
+#if WAC_PCM_FIXED
+// Q15 定点系数（归一化后的 float 表 ×32768，pcm_out_begin 里换算一次）+ int16 滑动窗口
+static int16_t s_fir_48k_q[FIR_TAPS];
+static int16_t s_fir_44k_q[FIR_TAPS];
+static int16_t s_fir_hist_q[FIR_TAPS];
+#else
 static float s_fir_hist[FIR_TAPS];   // 跨块的输入历史（滤波滑动窗口）
 static size_t s_fir_len = 0;
+#endif
+
+// 归一化后的系数（直流增益 = 1）。原始 Hamming 窗 sinc 的系数和只有 0.65~0.69，
+// 直接用等于白吃 ~3.7dB——音乐能量主要在低频段全量吃这个衰减，是"音量开到
+// 最大还是小"的元凶之一。begin 时按系数和归一化，频响形状不变只补回增益；
+// Q15 定点表从归一化后的表换算，浮点/定点两条路径一起生效。
+// 满幅热信号过完正好贴 ±32767，超界一律靠出口饱和兜住（不留软余量）。
+static float s_fir_48k_n[FIR_TAPS];
+static float s_fir_44k_n[FIR_TAPS];
+
+static void fir_norm_init(void)
+{
+    const float *src[2] = {FIR_48K, FIR_44K};
+    float *dst[2] = {s_fir_48k_n, s_fir_44k_n};
+    for (int t = 0; t < 2; t++) {
+        float sum = 0.0f;
+        for (int i = 0; i < FIR_TAPS; i++) sum += src[t][i];
+        if (sum <= 0.0001f) sum = 1.0f;  // 兜底：系数异常时不放大
+        for (int i = 0; i < FIR_TAPS; i++) dst[t][i] = src[t][i] / sum;
+    }
+}
 
 static int16_t s_mono[IN_CHUNK];
 static int16_t *s_outbuf = nullptr;
 
 static uint32_t s_last_check = 0;
 static uint32_t s_last_skip_log = 0;
+static int s_dbg_min = 0, s_dbg_max = 0;  // 诊断：最近一块解码 PCM 幅度
 
 // 追赶态
 static bool s_catching = false;
@@ -167,20 +212,27 @@ static void ring_consume_locked(size_t n)
 
 static void reset_resampler_locked(void)
 {
+#if WAC_PCM_FIXED
+    s_pos_q = 0;
+    memset(s_fir_hist_q, 0, sizeof(s_fir_hist_q));
+#else
     s_pos = 0.0;
-    s_prev = 0;
-    s_have_prev = false;
     // 清空 FIR 历史缓冲
     memset(s_fir_hist, 0, sizeof(s_fir_hist));
     s_fir_len = 0;
+#endif
+    s_prev = 0;
+    s_have_prev = false;
 }
 
 // 抗混叠 FIR 低通：48k/44.1k -> 22.05k 是 >2:1 抽取，线性插值会严重混叠（刺耳杂音）。
 // 用 32 阶 FIR（Hamming 窗，截止 ~7.2kHz）先低通再抽取，杂音基本消失。
 // FIR 是无反馈的滑动窗口滤波，不会像 IIR 那样跨块累积误差导致静音。
-// 系数按 fc=0.45*OUT_RATE/input_rate 归一化设计，不同输入采样率用不同组。
+// 系数按 fc=0.45*OUT_RATE/input_rate 设计，begin 时再按系数和归一化到
+// DC 增益=1（原始系数和只有 0.65~0.69，见 fir_norm_init）。不同输入采样率用不同组。
 // 简化实现：前置 FIR 低通 + 线性插值抽取。FIR 历史跨块保留。
 
+#if !WAC_PCM_FIXED
 // 对单个输入样本做 FIR 低通，返回滤波后的值
 static inline float fir_filter(const float *coef, float x)
 {
@@ -193,31 +245,114 @@ static inline float fir_filter(const float *coef, float x)
     for (int i = 0; i < FIR_TAPS; i++) acc += coef[i] * s_fir_hist[i];
     return acc;
 }
+#endif  // !WAC_PCM_FIXED
+
+#if WAC_PCM_FIXED
+// 归一化后的 float 表 -> Q15 定点系数，只在 pcm_out_begin 里跑一次（不在音频路径上）
+static void fir_q_init(void)
+{
+    for (int i = 0; i < FIR_TAPS; i++) {
+        s_fir_48k_q[i] = (int16_t)(s_fir_48k_n[i] >= 0 ? s_fir_48k_n[i] * 32768.0f + 0.5f
+                                                       : s_fir_48k_n[i] * 32768.0f - 0.5f);
+        s_fir_44k_q[i] = (int16_t)(s_fir_44k_n[i] >= 0 ? s_fir_44k_n[i] * 32768.0f + 0.5f
+                                                       : s_fir_44k_n[i] * 32768.0f - 0.5f);
+    }
+}
+
+// 定点 FIR：int16 系数 × int16 历史，int32 累加。
+// 归一化后满幅直流正好顶到满量程；对抗性最坏 |acc| 理论上可超 int32，
+// 所以出口做饱和，不靠类型截断。
+static inline int16_t fir_filter_q(const int16_t *coef, int16_t x)
+{
+    // 滑动窗口：hist[0] 是最新，hist[FIR_TAPS-1] 是最旧
+    for (int i = FIR_TAPS - 1; i > 0; i--) s_fir_hist_q[i] = s_fir_hist_q[i - 1];
+    s_fir_hist_q[0] = x;
+
+    int32_t acc = 16384;  // >>15 前先加 16384 做四舍五入
+    for (int i = 0; i < FIR_TAPS; i++) acc += (int32_t)coef[i] * s_fir_hist_q[i];
+    acc >>= 15;
+    if (acc > 32767) acc = 32767;
+    if (acc < -32768) acc = -32768;
+    return (int16_t)acc;
+}
+
+// 定点版重采样：int16 系数 FIR + Q15 定点相位插值。
+// C3 无 FPU：浮点版每个输入样本 ~4500 周期（软浮点乘/加都是几十上百周期的子程序
+// 调用），44.1k 全速 ~2 亿周期/s > 整核，实测只能跑 0.42x 实时；定点版每样本
+// ~350 周期（RV32IMC 一条 mul 的事），全速 ≈ 1500 万周期/s ≈ 10% CPU。
+// 判定/钳位/语义与浮点版逐行对应：step>1.05 挂 FIR；v = prev + (cur-prev)*pos。
+// 乘积上限 |cur-prev|<=65535 × pos<=32767 ≈ 2.147e9 < INT32_MAX，int32 放得下。
+static size_t resample_q_locked(const int16_t *in, size_t n, int16_t *out, size_t cap,
+                                uint32_t rate)
+{
+    uint32_t step_q = (uint32_t)(((uint64_t)rate << 15) / OUT_RATE);
+    if (!step_q) step_q = 1;  // 兜底，与浮点版 step<0.0001 钳位同意图（正常进不来）
+
+    const int16_t *fir = nullptr;
+    if (step_q > 34406) {  // 1.05 << 15，与浮点版 step>1.05 同判
+        if (rate >= 46000) fir = s_fir_48k_q;
+        else fir = s_fir_44k_q;
+    }
+
+    size_t oc = 0;
+    for (size_t i = 0; i < n; i++) {
+        int16_t cur = in[i];
+        if (fir) cur = fir_filter_q(fir, cur);
+        if (!s_have_prev) {
+            s_prev = cur;
+            s_pos_q = 0;
+            s_have_prev = true;
+            continue;
+        }
+
+        while (s_pos_q < 32768) {
+            if (oc >= cap) return oc;  // 实际不会发生（cap 远大于常见倍率）
+            int32_t v = (int32_t)s_prev +
+                        (int32_t)(((int32_t)(cur - s_prev) * (int32_t)s_pos_q) >> 15);
+            if (v > 32767) v = 32767;
+            if (v < -32768) v = -32768;
+            out[oc++] = (int16_t)v;
+            s_pos_q += step_q;
+        }
+        s_pos_q -= 32768;
+        s_prev = cur;
+    }
+    return oc;
+}
+#endif  // WAC_PCM_FIXED
 
 // 线性插值：输入 rate Hz -> 输出 24000。step 是每个输出样本跨过的输入样本数。
+// C3（WAC_PCM_FIXED=1）走定点实现，S3 有 FPU 保持浮点实现。
 static size_t resample_locked(const int16_t *in, size_t n, int16_t *out, size_t cap,
                               uint32_t rate)
 {
     if (!rate) rate = OUT_RATE;
+#if WAC_PCM_FIXED
+    return resample_q_locked(in, n, out, cap, rate);
+#else
     double step = (double)rate / (double)OUT_RATE;
     if (step < 0.0001) step = 0.0001;
 
     // 降采样（step>1）时用 FIR 抗混叠低通，否则旁路
-    const float *fir = nullptr;
-    if (step > 1.05) {
-        if (rate >= 46000) fir = FIR_48K;
-        else if (rate >= 43000) fir = FIR_44K;
-        else {
-            // 其它采样率（32k/24k/22k 等）用 44k 系数近似，杂音已可接受
-            fir = FIR_44K;
+        const float *fir = nullptr;
+        if (step > 1.05) {
+            if (rate >= 46000) fir = s_fir_48k_n;
+            else if (rate >= 43000) fir = s_fir_44k_n;
+            else {
+                // 其它采样率（32k/24k/22k 等）用 44k 系数近似，杂音已可接受
+                fir = s_fir_44k_n;
+            }
         }
-    }
 
     size_t oc = 0;
     for (size_t i = 0; i < n; i++) {
         int16_t cur = in[i];
         if (fir) {
             float f = fir_filter(fir, (float)cur);
+            // 归一化后满幅热信号会贴/超 ±32767：float -> int16 的超界转换是
+            // 未定义行为（回绕成反相大脉冲=剧烈破音），必须饱和钳位
+            if (f > 32767.0f) f = 32767.0f;
+            if (f < -32768.0f) f = -32768.0f;
             cur = (int16_t)(f >= 0 ? f + 0.5f : f - 0.5f);
         }
         if (!s_have_prev) {
@@ -240,6 +375,7 @@ static size_t resample_locked(const int16_t *in, size_t n, int16_t *out, size_t 
         s_prev = cur;
     }
     return oc;
+#endif  // WAC_PCM_FIXED
 }
 
 static void log_skip_locked(const char *what, uint32_t lat_ms, uint32_t dropped_ms)
@@ -319,6 +455,10 @@ bool pcm_out_begin(void)
     s_drain_stop = false;
     s_rate = OUT_RATE;
     s_channels = 1;
+    fir_norm_init();  // FIR 系数归一化到 DC 增益=1（一次性，不在音频路径上）
+#if WAC_PCM_FIXED
+    fir_q_init();  // 归一化后的 float 表 -> Q15 系数
+#endif
     reset_resampler_locked();
     s_last_check = 0;
     s_last_skip_log = 0;
@@ -335,9 +475,10 @@ bool pcm_out_begin(void)
 
     // 核 1 = 音频链专用核（player_ctl/player_io/alarm 同核）；
     // 核 0 留给 WiFi/lwIP + LVGL + 80 口 httpd + 8080（见 platformio.ini 的 ARDUINO_RUNNING_CORE）。
-    // 优先级 4 > 解码(3)：泵每 8.3ms 必须发一块（墙钟实时），解锁后要立刻被调度，
-    // 否则被解码突发压着走空环形缓冲 -> N32 ACK 超时级联 -> 断流
-    BaseType_t ok = xTaskCreatePinnedToCore(pcm_task, "pcm_out", 4096, NULL, 4, &s_task, 1);
+    // 优先级 7 > 解码(6)：泵每 8.3ms 必须发一块（墙钟实时），解锁后要立刻被调度，
+    // 否则被解码突发压着走空环形缓冲 -> N32 ACK 超时级联 -> 断流。
+    // 音频链整体高于核 0 的 httpd(5)/web(4)，见 pcm_out.h 的 AUDIO_PRIO_* 注释。
+    BaseType_t ok = xTaskCreatePinnedToCore(pcm_task, "pcm_out", 4096, NULL, AUDIO_PRIO_PUMP, &s_task, 1);
     if (ok != pdPASS) {
         Serial.println("[pcm] task create failed");
         s_inited = false;
@@ -450,6 +591,17 @@ size_t pcm_out_push(const int16_t *data, size_t samples)
         // 上面的追赶丢弃块不经过 EQ，免得白烧 CPU。输出饱和到 int16。
         eq_process(s_outbuf, oc);
 
+        // 诊断幅度：最近一块解码 PCM 的 min/max（静音数据会表现为 min≈max≈0）
+        {
+            int16_t mn = 32767, mx = -32768;
+            for (size_t i = 0; i < oc; i++) {
+                if (s_outbuf[i] < mn) mn = s_outbuf[i];
+                if (s_outbuf[i] > mx) mx = s_outbuf[i];
+            }
+            s_dbg_min = mn;
+            s_dbg_max = mx;
+        }
+
         size_t w = ring_write_locked(s_outbuf, oc);
         if (w < oc) {
             // 环形缓冲满了（消费者被 N32 卡住），丢新数据，保证延迟不涨
@@ -471,6 +623,21 @@ uint32_t pcm_out_latency_ms(void)
     uint32_t ms = ring_ms_locked();
     xSemaphoreGive(s_lock);
     return ms;
+}
+
+void pcm_out_debug(int *ring_samples, int *pcm_min, int *pcm_max)
+{
+    if (!s_inited) {
+        if (ring_samples) *ring_samples = -1;
+        if (pcm_min) *pcm_min = 0;
+        if (pcm_max) *pcm_max = 0;
+        return;
+    }
+    if (xSemaphoreTake(s_lock, pdMS_TO_TICKS(50)) != pdTRUE) return;
+    if (ring_samples) *ring_samples = (int)s_count;
+    if (pcm_min) *pcm_min = s_dbg_min;
+    if (pcm_max) *pcm_max = s_dbg_max;
+    xSemaphoreGive(s_lock);
 }
 
 void pcm_out_drop(uint32_t ms)

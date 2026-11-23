@@ -35,15 +35,9 @@ namespace {
 const char *kApiPrefix = "http://t.weather.itboy.net/api/weather/city/";
 const char *kSearchHost = "toy1.weather.com.cn";
 const char *kSearchRef = "http://www.weather.com.cn/";  // 不带 Referer 搜索接口只回 "()"
-// Go player.DownWeather 同款 TTS 地址。
-// C3 无 PSRAM：dds.dui.ai 的 http 端点实测可用（200/0.3s），避开 TLS 的 ~35KB 堆开销
-#if WAC_HEADLESS
-const char *kTtsUrl =
-    "http://dds.dui.ai/runtime/v1/synthesize?voiceId=cyangfp&speed=1&volume=100&audioType=mp3&text=";
-#else
+// Go player.DownWeather 同款 TTS 地址，统一走 https
 const char *kTtsUrl =
     "https://dds.dui.ai/runtime/v1/synthesize?voiceId=cyangfp&speed=1&volume=100&audioType=mp3&text=";
-#endif
 const char *kJsonType = "application/json; charset=utf-8";
 
 // ---------------------------------------------------------------- 缓存

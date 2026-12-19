@@ -320,6 +320,9 @@ void app_cmd_feed(const char *raw)
         return;
     }
     if (cmd.startsWith("play ")) {
+        // 直接播 URL：清掉私人FM续播状态；直链不是从待播放队列弹出来的，不当当前项
+        player_clear_fm();
+        player_queue_clear_current();
         player_play_url(appstr::trim(cmd.substring(5)));
         return;
     }

@@ -24,6 +24,7 @@
 #include "../app/app_cmd.h"
 #include "../app/app_common.h"
 #include "../app/app_config.h"
+#include "../app/app_music.h"
 #include "../app/app_net.h"
 #include "../app/player.h"
 #include "../audio/eq.h"
@@ -212,22 +213,16 @@ String jesc(const String &s)
 
 // ---------------------------------------------------------------- id 归一化
 
-// 分享链接里取 id= 后面的值；本地目录原样返回（player 自己会扫目录）
+// 分享链接 / 短链归一化成当前平台的 id（对齐 Go 的 nemusic.ParseID，按平台分发）；
+// 本地目录原样返回（player 自己会扫目录）
 String parse_id(const String &raw)
 {
-    String s = appstr::trim(raw);
-    if (!s.length()) return s;
-    if (s[0] == '/' || s[0] == '.') return s;
-    int p = s.indexOf("id=");
-    if (p >= 0) {
-        String rest = s.substring(p + 3);
-        int amp = rest.indexOf('&');
-        if (amp >= 0) rest = rest.substring(0, amp);
-        int q = rest.indexOf('#');
-        if (q >= 0) rest = rest.substring(0, q);
-        if (rest.length()) return rest;
-    }
-    return s;
+    return music_parse_id("playlist", raw);
+}
+
+String parse_song_id(const String &raw)
+{
+    return music_parse_id("song", raw);
 }
 
 // ================================================================ 闹钟
@@ -359,7 +354,7 @@ esp_err_t h_playlist(httpd_req_t *req)
 
 esp_err_t h_playmusic(httpd_req_t *req)
 {
-    String id = parse_id(qget(req, "id"));
+    String id = parse_song_id(qget(req, "id"));
     if (!id.length()) return send_html(req, String("<h1>id is empty</h1>") + JS2HOME);
     bool loop = qget(req, "loopMode").length() > 0;
     player_play_music(id);

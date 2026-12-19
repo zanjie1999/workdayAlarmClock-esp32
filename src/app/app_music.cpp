@@ -2035,3 +2035,298 @@ bool music_fm_playlist(std::vector<String> *ids, std::vector<String> *names, Str
     }
     return wyy_fm_playlist(ids, names, err);
 }
+
+// ============================================================================
+// id 归一化（Go nemusic.ParseID + 各平台的 ParsePlaylistID / ParseSongID）
+// ============================================================================
+
+namespace {
+
+// Go 的 followShortLink：补上协议头，请求一次拿最终 URL；打不开返回空串
+String follow_short_link(const String &u)
+{
+    String url = u;
+    if (!url.startsWith("http://") && !url.startsWith("https://")) url = "https://" + url;
+    return http_resolve_url(url);
+}
+
+// 在 s 里找 needle，从它后面取第一段连续的数字（Go 正则里的 (\d+)）。找不到返回空串
+String digits_after(const String &s, const String &needle, int from = 0)
+{
+    const int p = s.indexOf(needle, from);
+    if (p < 0) return String();
+    int i = p + (int)needle.length();
+    while (i < (int)s.length() && (s[i] == ' ' || s[i] == '=' || s[i] == '/' || s[i] == '?')) i++;
+    String d;
+    while (i < (int)s.length() && s[i] >= '0' && s[i] <= '9') d += s[i++];
+    return d;
+}
+
+// 取 needle 后面第一段 8~20 位字母数字（QQ 的 songmid）
+String alnum_after(const String &s, const String &needle)
+{
+    const int p = s.indexOf(needle);
+    if (p < 0) return String();
+    int i = p + (int)needle.length();
+    String d;
+    while (i < (int)s.length() && d.length() < 20) {
+        const char c = s[i];
+        const bool ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+        if (!ok) break;
+        d += c;
+        i++;
+    }
+    return (d.length() >= 8) ? d : String();
+}
+
+bool is_alnum_8_20(const String &s)
+{
+    if (s.length() < 8 || s.length() > 20) return false;
+    for (size_t i = 0; i < s.length(); i++) {
+        const char c = s[i];
+        const bool ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+        if (!ok) return false;
+    }
+    return true;
+}
+
+// 酷狗单曲 id：32 位 hex，可带 _<albumid>
+bool is_kugou_hash(const String &s)
+{
+    if (s.length() != 32) return false;
+    for (size_t i = 0; i < 32; i++) {
+        const char c = s[i];
+        const bool ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+        if (!ok) return false;
+    }
+    return true;
+}
+
+bool is_kugou_song_id(const String &s)
+{
+    const int u = s.indexOf('_');
+    if (u < 0) return is_kugou_hash(s);
+    if (!is_kugou_hash(s.substring(0, u))) return false;
+    const String album = s.substring(u + 1);
+    return album.length() && digits_only(album).length() > 0;
+}
+
+String netease_parse_id(const String &raw, bool song)
+{
+    String s = raw;
+    if (digits_only(s).length()) return s;
+    // 短链 163cn.tv/xxx：先跟随跳转拿到真实地址
+    int p = s.indexOf("163cn.tv/");
+    if (p >= 0) {
+        int b = p;
+        while (b > 0 && !(s[b - 1] == ' ' || s[b - 1] == '/' || s[b - 1] == '"')) b--;
+        int e = p + 9;
+        while (e < (int)s.length() && s[e] != ' ' && s[e] != '"' && s[e] != '<' && s[e] != '\'') e++;
+        const String url = follow_short_link(s.substring(b, e));
+        if (url.length()) s = url;
+    }
+    // playlist?...id=123 / song?...id=123（中间不能跨过 #）
+    const String key = song ? "song?" : "playlist?";
+    int q = s.indexOf(key);
+    if (q < 0) return s;
+    int hash = s.indexOf('#', q);
+    if (hash < 0) hash = (int)s.length();
+    const String id = digits_after(s, "id=", q);
+    // id= 必须出现在 # 之前
+    const int idp = s.indexOf("id=", q);
+    if (id.length() && idp >= 0 && idp < hash) return id;
+    return s;
+}
+
+String qq_parse_id(const String &raw, bool song)
+{
+    String s = raw;
+    // 短链 c6.y.qq.com/xxx
+    int p = s.indexOf("c6.y.qq.com/");
+    if (p >= 0) {
+        int b = p;
+        while (b > 0 && !(s[b - 1] == ' ' || s[b - 1] == '/' || s[b - 1] == '"')) b--;
+        if (b >= 7 && s.substring(b - 7, b) == "http://") b -= 7;
+        else if (b >= 8 && s.substring(b - 8, b) == "https://") b -= 8;
+        int e = p + 12;
+        while (e < (int)s.length() && s[e] != ' ' && s[e] != '"' && s[e] != '<' && s[e] != '\'') e++;
+        const String url = follow_short_link(s.substring(b, e));
+        if (url.length()) s = url;
+    }
+    if (song) {
+        String m = alnum_after(s, "songDetail/");
+        if (m.length()) return m;
+        m = alnum_after(s, "songmid=");
+        if (m.length()) return m;
+        return s;
+    }
+    String id = digits_after(s, "playlist/");
+    if (id.length()) return id;
+    id = digits_after(s, "disstid=");
+    if (id.length()) return id;
+    // taoge.html?...id=123
+    const int t = s.indexOf("taoge.html");
+    if (t >= 0) {
+        int hash = s.indexOf('#', t);
+        if (hash < 0) hash = (int)s.length();
+        const String d = digits_after(s, "id=", t);
+        const int idp = s.indexOf("id=", t);
+        if (d.length() && idp >= 0 && idp < hash) return d;
+    }
+    return s;
+}
+
+String kugou_parse_id(const String &raw, bool song)
+{
+    String s = raw;
+    if (song) {
+        if (is_kugou_song_id(s)) return s;
+        const int i = s.indexOf("hash=");
+        if (i >= 0) {
+            String rest = s.substring(i + 5);
+            // 到 & 或 # 为止，取先出现的那个
+            int stop = (int)rest.length();
+            const int amp = rest.indexOf('&'), hash = rest.indexOf('#');
+            if (amp >= 0 && amp < stop) stop = amp;
+            if (hash >= 0 && hash < stop) stop = hash;
+            rest = appstr::trim(rest.substring(0, stop));
+            if (is_kugou_song_id(rest)) return rest;
+        }
+        return s;
+    }
+    if (digits_only(s).length()) return s;
+    String id = digits_after(s, "special/single/");
+    if (id.length()) return id;
+    id = digits_after(s, "specialid=");
+    if (id.length()) return id;
+    return s;
+}
+
+// Go 的 mergeCookie：原有顺序保留，updates 里有的换值，没有的新名字按字母序追加
+String merge_cookie(const String &original, const std::map<String, String> &updates)
+{
+    std::vector<String> names;
+    std::vector<String> parts;
+    int start = 0;
+    while (start <= (int)original.length()) {
+        const int semi = original.indexOf(';', start);
+        String part = (semi < 0) ? original.substring(start) : original.substring(start, semi);
+        part = appstr::trim(part);
+        const int eq = part.indexOf('=');
+        if (eq > 0) {
+            const String name = appstr::trim(part.substring(0, eq));
+            bool seen = false;
+            for (size_t i = 0; i < names.size(); i++) {
+                if (names[i] == name) seen = true;
+            }
+            if (name.length() && !seen) {
+                names.push_back(name);
+                const auto it = updates.find(name);
+                parts.push_back(it != updates.end() ? name + "=" + it->second : part);
+            }
+        }
+        if (semi < 0) break;
+        start = semi + 1;
+    }
+    for (auto it = updates.begin(); it != updates.end(); ++it) {
+        bool seen = false;
+        for (size_t i = 0; i < names.size(); i++) {
+            if (names[i] == it->first) seen = true;
+        }
+        if (!seen) parts.push_back(it->first + "=" + it->second);
+    }
+    String out;
+    for (size_t i = 0; i < parts.size(); i++) {
+        if (i) out += "; ";
+        out += parts[i];
+    }
+    return out;
+}
+
+const char *kWyyRefreshApi = "https://interface.music.163.com/eapi/login/token/refresh";
+const char *kWyyRefreshPath = "/api/login/token/refresh";
+
+}  // namespace
+
+String music_parse_id(const char *kind, const String &raw)
+{
+    String s = appstr::trim(raw);
+    if (!s.length()) return s;
+    // 本地路径原样返回（player 自己会扫目录）
+    if (s[0] == '/' || s.startsWith("./") || s.startsWith("../")) return s;
+
+    const bool song = kind && !strcmp(kind, "song");
+    const String api = music_api();
+    if (api == "qq") return qq_parse_id(s, song);
+    if (api == "kugou") return kugou_parse_id(s, song);
+    return netease_parse_id(s, song);
+}
+
+bool music_refresh_cookie(String *err)
+{
+    err->clear();
+    if (!music_is_netease(music_api())) {
+        *err = "非网易云平台";
+        return false;
+    }
+    const String original = appstr::trim(cfg_cookie());
+    if (!original.length()) {
+        *err = "没有可刷新的Cookie";
+        return false;
+    }
+    String params;
+    if (!wyy_eapi_sign(kWyyRefreshPath, "{}", &params)) {
+        *err = "加密刷新请求失败";
+        return false;
+    }
+    const String form = "params=" + url_encode(params);
+    const String extra = "Referer: https://music.163.com/\r\n"
+                         "User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64)\r\n";
+    String resp;
+    std::vector<String> set_cookies;
+    if (!http_post_collect_cookies(kWyyRefreshApi, original + kWyyClientCookieExt, extra, form,
+                                   "application/x-www-form-urlencoded", &resp, &set_cookies)) {
+        *err = "请求刷新接口出错";
+        return false;
+    }
+    if (js_num(resp.c_str(), "code") != 200) {
+        *err = "刷新接口返回异常: " + js_get(resp.c_str(), "code");
+        return false;
+    }
+    std::map<String, String> updates;
+    for (size_t i = 0; i < set_cookies.size(); i++) {
+        const int eq = set_cookies[i].indexOf('=');
+        if (eq > 0) updates[set_cookies[i].substring(0, eq)] = set_cookies[i].substring(eq + 1);
+    }
+    if (updates.empty()) {
+        *err = "刷新接口没有返回可用Cookie";
+        return false;
+    }
+
+    const String merged = merge_cookie(original, updates);
+    if (merged == original) {
+        ALOG("music", "Cookie刷新成功，内容未变化");
+        return true;
+    }
+    {
+        CfgLock lk;
+        g_cfg.cookie = merged;
+    }
+    cfg_save();
+    ALOG("music", "Cookie刷新成功，已写回配置");
+    return true;
+}
+
+void music_start_cookie_refresh()
+{
+    // 网易云才有登录态可刷；没填 cookie 就不用起任务
+    if (!music_is_netease(music_api()) || !cfg_cookie().length()) return;
+    xTaskCreatePinnedToCore(
+        [](void *p) {
+            (void)p;
+            String err;
+            if (!music_refresh_cookie(&err)) ALOG("music", "Cookie刷新失败: %s", err.c_str());
+            vTaskDelete(nullptr);
+        },
+        "cookie_refresh", 8192, nullptr, 3, nullptr, 0);
+}

@@ -6,6 +6,7 @@
 #include <esp_heap_caps.h>
 #include <sys/time.h>
 #include <time.h>
+#include <vector>
 
 #include "app_common.h"
 #include "app_config.h"
@@ -288,7 +289,8 @@ static bool read_line(WiFiClient *c, String *out, uint32_t timeout_ms)
 
 static HttpStream *stream_open(const char *method, const String &url, const String &cookie,
                                const String &body, const char *ctype, int *status,
-                               uint32_t timeout_ms = 5000, const String &extra = String())
+                               uint32_t timeout_ms = 5000, const String &extra = String(),
+                               String *final_url = nullptr, std::vector<String> *set_cookies = nullptr)
 {
     if (status) *status = 0;
     if (!net_connected()) {
@@ -399,6 +401,15 @@ static HttpStream *stream_open(const char *method, const String &url, const Stri
                 location = appstr::trim(line.substring(9));
             else if (low.startsWith("transfer-encoding:") && low.indexOf("chunked") >= 0)
                 chunked = true;
+            else if (set_cookies && low.startsWith("set-cookie:")) {
+                // 只要 "name=value" 这一段；Max-Age<0 / 没值的是让删，跳过（Go 同款）
+                const String v = appstr::trim(line.substring(11));
+                const int semi = v.indexOf(';');
+                const String kv = appstr::trim(semi >= 0 ? v.substring(0, semi) : v);
+                if (kv.indexOf('=') > 0 && appstr::trim(kv.substring(kv.indexOf('=') + 1)).length() &&
+                    !(low.indexOf("max-age=0") >= 0 || low.indexOf("max-age=-") >= 0))
+                    set_cookies->push_back(kv);
+            }
         }
         if (code >= 300 && code < 400 && location.length()) {
             cur = location;
@@ -406,6 +417,7 @@ static HttpStream *stream_open(const char *method, const String &url, const Stri
         }
         s->chunked = chunked;
         if (status) *status = code;
+        if (final_url) *final_url = cur;
         if (code != 200) {
             ALOG("net", "HTTP %d %s", code, cur.c_str());
             s->close_conn();
@@ -427,6 +439,18 @@ HttpStream *http_stream_open_to(const String &url, const String &cookie, int *st
                                 uint32_t timeout_ms)
 {
     return stream_open("GET", url, cookie, "", nullptr, status, timeout_ms);
+}
+
+// 短链解析：请求一次并跟随重定向，返回最终落地的 URL。不读 body，拿到就关。
+// 对 Go followShortLink 的行为：打不开返回空串（调用方退回原串自己解析）。
+String http_resolve_url(const String &url)
+{
+    String final_url;
+    int status = 0;
+    HttpStream *s = stream_open("GET", url, "", "", nullptr, &status, 8000, String(), &final_url);
+    if (s) http_stream_close(s);
+    // 非 200（如 403/404）时 stream_open 返回空，但 final_url 已经记到最后一跳
+    return final_url;
 }
 
 int http_stream_read(HttpStream *s, uint8_t *buf, int len, uint32_t timeout_ms)
@@ -486,6 +510,34 @@ static bool collect(HttpStream *s, char *dst, size_t cap, size_t *out_len)
     dst[total] = 0;
     if (out_len) *out_len = total;
     return total > 0;
+}
+
+bool http_post_collect_cookies(const String &url, const String &cookie, const String &extra,
+                               const String &body, const char *ctype, String *out,
+                               std::vector<String> *set_cookies, int *status)
+{
+    if (status) *status = 0;
+    int code = 0;
+    HttpStream *s = stream_open("POST", url, cookie, body, ctype, &code, 10000, extra, nullptr,
+                                set_cookies);
+    if (!s) {
+        if (status) *status = code;
+        return false;
+    }
+    const size_t cap = 16 * 1024;
+    char *buf = (char *)ps_malloc(cap);
+    if (!buf) buf = (char *)malloc(cap);
+    if (!buf) {
+        http_stream_close(s);
+        return false;
+    }
+    size_t len = 0;
+    const bool ok = collect(s, buf, cap, &len);
+    http_stream_close(s);
+    if (ok) *out = String(buf);
+    free(buf);
+    if (status) *status = code;
+    return ok;
 }
 
 // 带附加头的整包请求：QQ / 酷狗 / 网易云 eapi 共用。两个平台分支通用，

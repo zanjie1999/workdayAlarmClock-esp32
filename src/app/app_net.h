@@ -5,6 +5,7 @@
 #pragma once
 
 #include <Arduino.h>
+#include <vector>
 
 // ---------------------------------------------------------------- WiFi
 void net_begin();
@@ -36,6 +37,15 @@ HttpStream *http_stream_open_to(const String &url, const String &cookie, int *st
                                 uint32_t timeout_ms);
 int http_stream_read(HttpStream *s, uint8_t *buf, int len, uint32_t timeout_ms);  // -1 超时, 0 EOF
 void http_stream_close(HttpStream *s);
+
+// 短链解析：请求一次并跟随重定向，返回最终落地的 URL；打不开返回空串
+String http_resolve_url(const String &url);
+
+// POST 并把响应里的 Set-Cookie（"name=value" 形式，已跳过让删除的）收集到 set_cookies。
+// 登录态刷新用；其它行为同 http_request
+bool http_post_collect_cookies(const String &url, const String &cookie, const String &extra,
+                               const String &body, const char *ctype, String *out,
+                               std::vector<String> *set_cookies, int *status = nullptr);
 
 bool http_get_str(const String &url, const String &cookie, String *out, int retries = 2);
 bool http_post_form(const String &url, const String &form, const String &cookie, String *out,

@@ -21,6 +21,11 @@ bool music_is_fm_id(const String &id);
 // 当前配置的音乐平台（"netease" / "qq" / "kugou"，未知值按 netease）
 String music_api();
 
+// ---- id 归一化（对应 Go nemusic.ParseID）
+// 把分享链接或裸 id 归一化成平台 id；本地路径原样返回。
+// kind："playlist" 或 "song"。网易云 / QQ 支持 163cn.tv、c6.y.qq.com 短链（会发请求跟随跳转）。
+String music_parse_id(const char *kind, const String &raw);
+
 // ---- 缓存文件名（对齐 Go 的 CacheBase / listCachePath / saveListCache）
 // 歌曲缓存 <savePath>/<prefix><id>.mp3，歌单缓存 <savePath>/<prefix><id>.list。
 // prefix：网易云 ""、QQ "qq_"、酷狗 "kg_"；id 里非 [0-9a-zA-Z_-] 的字符换成 _
@@ -58,3 +63,10 @@ bool music_like(const String &id, const String &name, String *err);
 
 // ---- 私人FM：取一批（接口给几首就几首），目前只有网易云实现
 bool music_fm_playlist(std::vector<String> *ids, std::vector<String> *names, String *err);
+
+// ---- 登录态刷新（对应 Go nemusic.RefreshCookie）
+// 网易云：用 eapi 请求 login/token/refresh，把返回的 Set-Cookie 合并回配置并保存。
+// 没填 cookie 或请求失败时不动现有配置，只返回 false。
+bool music_refresh_cookie(String *err);
+// 启动后在后台跑一次 music_refresh_cookie（不阻塞启动；非网易云平台直接跳过）
+void music_start_cookie_refresh();

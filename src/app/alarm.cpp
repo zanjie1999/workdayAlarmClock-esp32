@@ -6,6 +6,7 @@
 
 #include "app_common.h"
 #include "app_config.h"
+#include "app_music.h"
 #include "app_net.h"
 #include "player.h"
 #include "../pcm_out.h"  // AUDIO_PRIO_*（alarm 任务属于音频链，见 pcm_out.h 注释）
@@ -458,9 +459,15 @@ static void alarm_task(void *arg)
 {
     (void)arg;
     uint32_t last_flush = millis();
+    bool cookie_refreshed = false;
     for (;;) {
         net_loop();      // 断线重连，内部 20s 节流
         alarm_tick();
+        // 联网后刷一次网易云登录态（Go 启动时的 go nemusic.RefreshCookie()）；只跑一次
+        if (!cookie_refreshed && net_connected()) {
+            cookie_refreshed = true;
+            music_start_cookie_refresh();
+        }
         if (millis() - last_flush > 15000) {
             last_flush = millis();
             cfg_flush();  // 标脏的配置（播放记录、小周日期）定期落盘

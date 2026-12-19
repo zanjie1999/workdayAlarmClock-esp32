@@ -23,6 +23,7 @@
 #include "ui/ui_alarm.h"
 
 #include "state/ui_settings.h"
+#include "state/playlist.h"
 
 #include "nav/keymap.h"
 #include "nav/bind_wizard.h"
@@ -66,6 +67,7 @@ extern "C" void ui_app_init(void)
     // 4) 平台层 + 状态层
     screen_init();
     wac_state_init();
+    playlist_init();
 
     // 5) 界面选项（读不到文件就用默认值：显示秒 / 不显示电量 / 12 小时制）
     ui_set_load("/littlefs/wac_ui.conf"); /* LittleFS 挂载点 /littlefs（app_config.cpp），根目录没有 VFS */

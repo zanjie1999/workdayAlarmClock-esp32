@@ -288,7 +288,7 @@ static bool read_line(WiFiClient *c, String *out, uint32_t timeout_ms)
 
 static HttpStream *stream_open(const char *method, const String &url, const String &cookie,
                                const String &body, const char *ctype, int *status,
-                               uint32_t timeout_ms = 5000)
+                               uint32_t timeout_ms = 5000, const String &extra = String())
 {
     if (status) *status = 0;
     if (!net_connected()) {
@@ -361,6 +361,8 @@ static HttpStream *stream_open(const char *method, const String &url, const Stri
             req += cookie;
             req += "\r\n";
         }
+        // 附加请求头（Referer / 自定义 UA 覆盖等），调用方保证每行以 \r\n 结尾
+        req += extra;
         if (body.length()) {
             req += "Content-Type: ";
             req += ctype ? ctype : "application/x-www-form-urlencoded";
@@ -484,6 +486,45 @@ static bool collect(HttpStream *s, char *dst, size_t cap, size_t *out_len)
     dst[total] = 0;
     if (out_len) *out_len = total;
     return total > 0;
+}
+
+// 带附加头的整包请求：QQ / 酷狗 / 网易云 eapi 共用。两个平台分支通用，
+// 缓冲按 PSRAM 优先（无 PSRAM 的板子退内部 RAM）。
+bool http_request(const String &url, const String &cookie, const String &extra, const String &body,
+                  const char *ctype, String *out, int *status, int retries, uint32_t timeout_ms)
+{
+    if (status) *status = 0;
+    for (int attempt = 0; attempt <= retries; attempt++) {
+        int code = 0;
+        HttpStream *s = stream_open(body.length() ? "POST" : "GET", url, cookie, body,
+                                    ctype ? ctype : "application/x-www-form-urlencoded", &code,
+                                    timeout_ms, extra);
+        if (s) {
+            const size_t cap = 64 * 1024;
+            char *buf = (char *)ps_malloc(cap);
+            if (!buf) buf = (char *)malloc(cap);
+            if (!buf) {
+                http_stream_close(s);
+                ALOG("net", "http_request 缓冲分配失败");
+                return false;
+            }
+            size_t len = 0;
+            bool ok = collect(s, buf, cap, &len);
+            http_stream_close(s);
+            if (ok) {
+                *out = String(buf);
+                free(buf);
+                if (status) *status = code;
+                return true;
+            }
+            free(buf);
+            ALOG("net", "http_request %s 读响应失败 status=%d（收到 %u 字节）", url.c_str(), code,
+                 (unsigned)len);
+        }
+        if (status) *status = code;
+        if (attempt < retries) vTaskDelay(pdMS_TO_TICKS(600));
+    }
+    return false;
 }
 
 #if WAC_HEADLESS
@@ -741,6 +782,31 @@ char *http_get_ps(const String &url, const String &cookie, size_t cap, size_t *o
     return nullptr;
 }
 #endif
+
+// http_get_ps 的带附加头版本（QQ / 酷狗歌单要 Referer）。两个平台分支通用。
+char *http_get_ps_headers(const String &url, const String &cookie, size_t cap, size_t *out_len,
+                          const String &extra, int retries)
+{
+    for (int attempt = 0; attempt <= retries; attempt++) {
+        int status = 0;
+        HttpStream *s = stream_open("GET", url, cookie, "", nullptr, &status, 8000, extra);
+        if (s) {
+            char *buf = (char *)ps_malloc(cap);
+            if (!buf) buf = (char *)malloc(cap);
+            if (!buf) {
+                http_stream_close(s);
+                ALOG("net", "分配 %u 字节失败", (unsigned)cap);
+                return nullptr;
+            }
+            bool ok = collect(s, buf, cap, out_len);
+            http_stream_close(s);
+            if (ok) return buf;
+            free(buf);
+        }
+        if (attempt < retries) vTaskDelay(pdMS_TO_TICKS(600));
+    }
+    return nullptr;
+}
 
 String url_encode(const String &s)
 {

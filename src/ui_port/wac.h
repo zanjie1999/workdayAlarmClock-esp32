@@ -145,6 +145,7 @@ typedef enum {
     WAC_PAGE_PLAYER,
     WAC_PAGE_SETTINGS,
     WAC_PAGE_ALARM,
+    WAC_PAGE_PLAYLIST,
     WAC_PAGE_COUNT
 } wac_page_id_t;
 

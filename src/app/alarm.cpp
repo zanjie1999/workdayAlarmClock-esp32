@@ -483,3 +483,5 @@ void alarm_begin()
     xTaskCreatePinnedToCore(alarm_task, "alarm", 7168, nullptr, AUDIO_PRIO_DECODE, nullptr, 1);
     ALOG("alarm", "定时任务已启动");
 }
+
+bool alarm_is_workday() { return s_is_workday; }

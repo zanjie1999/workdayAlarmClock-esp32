@@ -40,9 +40,18 @@ void http_stream_close(HttpStream *s);
 bool http_get_str(const String &url, const String &cookie, String *out, int retries = 2);
 bool http_post_form(const String &url, const String &form, const String &cookie, String *out,
                     int retries = 2);
+// 带附加请求头的整包请求（QQ / 酷狗 / 网易云 eapi 都要 Referer 或自定义 UA）。
+// extra 形如 "Referer: https://y.qq.com/\r\n"，原样接在 Cookie 之后；
+// body 非空即 POST。响应整包读进 out，上限 64KB。失败返回 false 并在 status 里给 HTTP 码。
+bool http_request(const String &url, const String &cookie, const String &extra, const String &body,
+                  const char *ctype, String *out, int *status = nullptr, int retries = 1,
+                  uint32_t timeout_ms = 8000);
 // 大响应（歌单详情）放 PSRAM，调用方负责 free()
 char *http_get_ps(const String &url, const String &cookie, size_t cap, size_t *out_len,
                   int retries = 2);
+// 同上，带附加请求头（Referer 等，每行以 \r\n 结尾）
+char *http_get_ps_headers(const String &url, const String &cookie, size_t cap, size_t *out_len,
+                          const String &extra, int retries = 2);
 
 #if WAC_HEADLESS
 // C3：开机尽早分配 24KB 常驻网络缓冲（此刻堆最干净），之后所有

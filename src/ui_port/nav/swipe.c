@@ -3,6 +3,7 @@
  */
 #include "swipe.h"
 #include "keymap.h"
+#include "../ui/page.h"
 #include "focus.h"
 #include "bind_wizard.h"
 
@@ -105,11 +106,12 @@ static void poll_cb(lv_timer_t *t)
 
     if (ax >= th && ax > ay) {
         note_swipe();
-        nav_page_dir(dx < 0 ? +1 : -1); /* 手指往左 → 下一页 */
+        if (!page_ring_locked()) nav_page_dir(dx < 0 ? +1 : -1); /* 手指往左 → 下一页 */
     }
     else if (ay >= th && ay > ax) {
+        int dir = (dy < 0) ? +1 : -1; /* 手指往上 → 下一个 */
         note_swipe();
-        focus_step(dy < 0 ? +1 : -1); /* 手指往上 → 下一个 */
+        if (!page_swipe(dir)) focus_step(dir);
     }
 }
 

@@ -23,3 +23,7 @@ bool wyy_song_url(const String &id, String *url, uint32_t *dur_ms = nullptr);
 
 // 曲名，查不到返回空串（调用方回退老文案）
 String wyy_song_name(const String &id);
+
+// weapi 签名与 csrf（供 app_music.cpp 的收藏 / 其它 weapi 接口复用）
+bool wyy_weapi_sign(const String &json, String *params, String *enc_sec_key);
+String wyy_csrf_from_cookie(const String &cookie);

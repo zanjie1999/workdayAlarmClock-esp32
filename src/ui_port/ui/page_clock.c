@@ -50,6 +50,11 @@ static int32_t s_ink_ofs;      /* 墨迹相对行框顶部的偏移 */
 static int32_t s_status_h;     /* 顶部状态区的实际高度（一行或两行，建页时定） */
 static int     s_last_sec = -1;
 
+/* 两行布局里天气那一格是定宽右对齐的（见 build）：宽度要跟着电量显不显示走，
+   电量一藏就把省下的一截让给天气。建页时算好这两个宽度，刷新电量时按需切。 */
+static int32_t s_weather_w[2]; /* [0]=电量隐藏 [1]=电量显示 */
+static bool    s_weather_fixed; /* 天气格是否是定宽的（两行布局） */
+
 static const char *WEEK_CN[] = {"周日", "周一", "周二", "周三", "周四", "周五", "周六"};
 
 /* 汉字（尤其楷体）在行框里是**偏下**的：行框上方留给 accent 的空档比下方大。
@@ -146,6 +151,13 @@ static void refresh_battery(void)
     static int s_last = -2;
     int        p     = battery_percent();
     bool       show  = (g_set.show_battery && p >= 0);
+
+    /* 两行布局：电量在左、天气在右，两个框叠在同一行上（都按行宽算，互不挤压）。
+       天气的宽度见 s_weather_w —— 电量藏起来时，那一截也归天气。 */
+    if (s_weather_fixed && s_weather_top) {
+        const int32_t w = s_weather_w[show ? 1 : 0];
+        if (lv_obj_get_width(s_weather_top) != w) lv_obj_set_width(s_weather_top, w);
+    }
 
     if (!show) {
         lv_obj_add_flag(s_batt, LV_OBJ_FLAG_HIDDEN);
@@ -428,7 +440,7 @@ static void build(lv_obj_t *root)
        所以按"最坏情况（电量显示着 + 最长天气）"量一遍：
          放得下 -> 一行：[电量][日期][星期][天气]
          放不下 -> 两行：[日期 ......][星期]
-                          [电量 ......][天气]
+                          [电量 ......][天气]（两个框叠在一行：电量贴左、天气贴右）
        行数决定 status_h，时钟的居中区间跟着算。 */
     const lv_font_t *f_top = ui_font_cjk(fs_top);
     const int32_t    lh    = lv_font_get_line_height(f_top);
@@ -451,7 +463,14 @@ static void build(lv_obj_t *root)
         int32_t w_weather = lv_text_get_width(weather_s, (uint32_t)strlen(weather_s), f_top, 0);
         if (w_weather > W * 2 / 5) w_weather = W * 2 / 5; /* 天气超了会自己省略 */
 
-        int32_t need = lv_text_get_width(batt_s, (uint32_t)strlen(batt_s), f_top, 0)
+        const int32_t w_batt = lv_text_get_width(batt_s, (uint32_t)strlen(batt_s), f_top, 0);
+
+        /* 天气那格实际能拿到多宽：整行减掉"最坏情况电量 + 一个间隔"，剩下的全给它。
+           电量隐藏时也不放宽 —— 否则开关电量会让天气左右跳。 */
+        int32_t w_weather_max = inner - w_batt - gap;
+        if (w_weather_max < inner / 2) w_weather_max = inner / 2; /* 极窄屏兜底 */
+
+        int32_t need = w_batt
                      + lv_text_get_width(ds, (uint32_t)strlen(ds), f_top, 0)
                      + lv_text_get_width(week_s, (uint32_t)strlen(week_s), f_top, 0)
                      + w_weather
@@ -489,15 +508,14 @@ static void build(lv_obj_t *root)
 
         lv_obj_t *r2 = NULL;
         if (two) {
+            /* 第二行不排 flex：电量贴左、天气贴右，两个框叠在同一行上。
+               flex 的 SPACE_BETWEEN 是按内容宽度分的，天气一长就被挤窄、
+               在自己的格子里换行（160 宽的屏上尤其明显，还会顶出 status_h）。 */
             r2 = lv_obj_create(top);
             lv_obj_remove_style_all(r2);
             lv_obj_set_size(r2, W, lh);
-            lv_obj_set_flex_flow(r2, LV_FLEX_FLOW_ROW);
-            lv_obj_set_flex_align(r2, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER,
-                                  LV_FLEX_ALIGN_CENTER);
             lv_obj_set_style_pad_left(r2, g_tk.pad + 2, 0);
             lv_obj_set_style_pad_right(r2, g_tk.pad + 2, 0);
-            lv_obj_set_style_pad_column(r2, gap, 0);
             lv_obj_remove_flag(r2, LV_OBJ_FLAG_SCROLLABLE);
         }
 
@@ -526,21 +544,22 @@ static void build(lv_obj_t *root)
             lv_obj_set_style_text_font(s_batt, f_top, 0);
             lv_obj_set_style_text_color(s_batt, COL_TEXT, 0);
             lv_label_set_text(s_batt, "");
+            lv_obj_align(s_batt, LV_ALIGN_LEFT_MID, 0, 0);
             lv_obj_add_flag(s_batt, LV_OBJ_FLAG_HIDDEN);
 
-            lv_obj_t *sp2 = lv_obj_create(r2); /* 撑开：电量在左、天气在右 */
-            lv_obj_remove_style_all(sp2);
-            lv_obj_set_height(sp2, 1);
-            lv_obj_set_flex_grow(sp2, 1);
-            lv_obj_remove_flag(sp2, LV_OBJ_FLAG_SCROLLABLE);
-            lv_obj_remove_flag(sp2, LV_OBJ_FLAG_CLICKABLE);
-
+            /* 天气：宽度吃掉"电量 + 间隔"以外的整行、右对齐；高度锁一行，
+               放不下就打点，不换行 —— 换行会把状态行顶出 status_h，压到时钟上。 */
+            s_weather_fixed = true;
+            s_weather_w[0]  = inner;         /* 电量隐藏：整行都给它 */
+            s_weather_w[1]  = w_weather_max; /* 电量显示：扣掉电量那一格 */
             s_weather_top = lv_label_create(r2);
             lv_obj_set_style_text_font(s_weather_top, f_top, 0);
             lv_obj_set_style_text_color(s_weather_top, COL_TEXT, 0);
-            lv_obj_set_style_max_width(s_weather_top, W * 2 / 5, 0);
+            lv_obj_set_size(s_weather_top, w_weather_max, lh);
+            lv_obj_set_style_text_align(s_weather_top, LV_TEXT_ALIGN_RIGHT, 0);
             lv_label_set_long_mode(s_weather_top, LV_LABEL_LONG_DOT);
             lv_label_set_text(s_weather_top, "--");
+            lv_obj_align(s_weather_top, LV_ALIGN_RIGHT_MID, 0, 0);
         }
         else {
             s_batt = lv_label_create(r1);
@@ -559,10 +578,13 @@ static void build(lv_obj_t *root)
             lv_obj_set_style_text_color(s_week, COL_TEXT, 0);
             lv_label_set_text(s_week, "");
 
+            s_weather_fixed = false; /* 一行布局：宽度交给 flex + max_width，不定宽 */
             s_weather_top = lv_label_create(r1);
             lv_obj_set_style_text_font(s_weather_top, f_top, 0);
             lv_obj_set_style_text_color(s_weather_top, COL_TEXT, 0);
             lv_obj_set_style_max_width(s_weather_top, W * 2 / 5, 0);
+            /* 高度也锁一行：宽度不够时打点，不换行 */
+            lv_obj_set_style_max_height(s_weather_top, lh, 0);
             lv_label_set_long_mode(s_weather_top, LV_LABEL_LONG_DOT);
             lv_label_set_text(s_weather_top, "--");
         }

@@ -9,6 +9,7 @@
 #include "../ui/ui_pause.h"
 #include "../ui/ui_alarm.h"
 #include "../state/ui_settings.h"
+#include "../state/playlist.h"
 
 static bool starts_with(const char *s, const char *prefix)
 {
@@ -43,11 +44,13 @@ void event_handle_line(const char *line)
         WAC_LOG("echo: %s", g_state.title);
         /* 时钟页底部也显示一份，10 秒后自己消失（停止播放时才可见） */
         wac_hint_set(WAC_HINT_ECHO, buf + 5, 10000);
+        playlist_mark_stale();
     }
     else if (strcmp(buf, "STOP") == 0) {
         g_state.state       = WAC_ST_STOP;
         g_state.progress_ms = 0;
         g_state.pos_valid   = false;
+        playlist_mark_stale();
     }
     else if (strcmp(buf, "PAUSE") == 0) {
         g_state.state = WAC_ST_PAUSED;
@@ -145,9 +148,48 @@ void event_handle_line(const char *line)
     else if (starts_with(buf, "PLAY ")) {
         snprintf(g_state.now_url, sizeof(g_state.now_url), "%s", buf + 5);
         handle_play_event();
+        playlist_mark_stale();
     }
     else if (starts_with(buf, "SONGID ")) {
         snprintf(g_state.now_id, sizeof(g_state.now_id), "%s", buf + 7);
+        playlist_mark_stale();
+    }
+    /* ---- 待播放列表的管道回复 ---- */
+    else if (starts_with(buf, "QLIST ")) {
+        int rev = 0, first = 0, total = 0;
+        if (sscanf(buf + 6, "%d %d %d", &rev, &first, &total) == 3) {
+            playlist_on_qlist(rev, first, total);
+        }
+    }
+    else if (starts_with(buf, "QITEM ")) {
+        /* QITEM <绝对下标> <歌名直到行尾>，歌名可为空、可含空格 */
+        const char *p = buf + 6;
+        char       *end = NULL;
+        long        idx = strtol(p, &end, 10);
+        if (end && end > p && *end == ' ') playlist_on_qitem((int)idx, end + 1);
+    }
+    else if (starts_with(buf, "QEND ")) {
+        int rev = 0;
+        if (sscanf(buf + 5, "%d", &rev) == 1) playlist_on_qend(rev);
+    }
+    else if (starts_with(buf, "QJUMP ")) {
+        const char *p  = buf + 6;
+        bool        ok = false;
+        if (strncmp(p, "OK ", 3) == 0) {
+            ok = true;
+            p += 3;
+        }
+        else if (strncmp(p, "FAIL ", 5) == 0) {
+            ok = false;
+            p += 5;
+        }
+        else {
+            p = NULL;
+        }
+        int rev = 0, first = 0, total = 0;
+        if (p && sscanf(p, "%d %d %d", &rev, &first, &total) == 3) {
+            playlist_on_qjump(ok, rev, first, total);
+        }
     }
     else {
         WAC_LOG_DEBUG("go: %s", buf);

@@ -7,8 +7,9 @@
  *   3 键：上下短=焦点 上下长=连发       确认短=确定 确认长=返回
  *   4 键：同 3 键 + BACK 短=返回上一层（时钟页=播放/暂停），BACK 长=停止播放
  *   5 键：确认/上一个/下一个/音量加/音量减（没有返回键）
- *         —— 确认长按当返回用；时钟页确认短按=播放/暂停；音量键短按调音量、
- *            长按切下一曲/上一曲
+ *         —— 确认长按当返回用；时钟页确认短按=播放/暂停、确认长按=停止
+ *            （确认键已经占了播放/暂停，返回就别再重复一遍）；
+ *            音量键短按调音量、长按切下一曲/上一曲
  *   6 键：5 键 + BACK（返回键独立，确认长按改回"一键"）
  *
  * 音量键是"绝对语义"，跟当前在哪个页面、焦点在哪都无关（响铃/绑定向导除外）：
@@ -66,17 +67,27 @@ static void nav_dir(int dir)
         focus_edit_step(dir);
         return;
     }
-    if (!focus_step(dir)) nav_page_dir(dir);
+    if (!focus_step(dir) && !page_ring_locked()) nav_page_dir(dir);
 }
 
 /* 返回上一层：在调节态里先退出调节（BACK 键在音量条上应该只是"退出来"）。
-   时钟页是根页面，没有"上一层"可回 —— 那里"返回"= 播放/暂停。 */
+   时钟页是根页面，没有"上一层"可回 —— 那里"返回"= 播放/暂停。
+   5 键模式例外：那一档的"返回"就是确认长按，而确认短按已经是播放/暂停，
+   所以时钟页的确认长按改成停止，免得两个操作打架（6 键有独立 BACK，不改）。 */
 static void nav_back_or_exit_edit(void)
 {
     if (focus_exit_edit()) return;
+    /* 页面可以先吃掉返回（大屏列表浏览态：退回左侧控件，不离开播放页） */
+    if (page_back()) return;
     if (page_current() == WAC_PAGE_CLOCK) {
-        WAC_LOG("back on clock page -> play/pause");
-        cmd_play_pause();
+        if (nav_mode() == 5) {
+            WAC_LOG("back on clock page (5 keys) -> stop");
+            cmd_stop();
+        }
+        else {
+            WAC_LOG("back on clock page -> play/pause");
+            cmd_play_pause();
+        }
         return;
     }
     nav_back();

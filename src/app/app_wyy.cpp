@@ -117,7 +117,7 @@ static String rand_key16()
     return s;
 }
 
-static bool weapi_sign(const String &json, String *params, String *enc_sec_key)
+bool wyy_weapi_sign(const String &json, String *params, String *enc_sec_key)
 {
     String key = rand_key16();
     String first;
@@ -130,7 +130,7 @@ static bool weapi_sign(const String &json, String *params, String *enc_sec_key)
     return rsa_hex(rev.c_str(), enc_sec_key);
 }
 
-static String csrf_from_cookie(const String &cookie)
+String wyy_csrf_from_cookie(const String &cookie)
 {
     int p = cookie.indexOf("__csrf=");
     if (p < 0) return String();
@@ -158,11 +158,11 @@ bool wyy_song_url(const String &id, String *url, uint32_t *dur_ms)
         level = "exhigh";
     }
 
-    String csrf = csrf_from_cookie(cookie);
+    String csrf = wyy_csrf_from_cookie(cookie);
     String body = "{\"ids\":\"[" + id + "]\",\"csrf_token\":\"" + csrf + "\",\"level\":\"" + level +
                   "\",\"encodeType\":\"mp3\"}";
     String params, enc_sec_key;
-    if (!weapi_sign(body, &params, &enc_sec_key)) {
+    if (!wyy_weapi_sign(body, &params, &enc_sec_key)) {
         ALOG("wyy", "weapi 签名失败");
         return false;
     }

@@ -16,13 +16,11 @@ extern "C" {
 #include "../wac.h"
 
 
-/* 单页最多几项可聚焦。设置页现在 7 项（6 项 + 有背光时的亮度），留点余量 */
-#define FOCUS_MAX_ITEMS 12
-
 typedef struct {
-    lv_obj_t *items[FOCUS_MAX_ITEMS];
-    int       n;
-    int       cur;
+    lv_obj_t **items; /* 动态数组（列表行数没有固定上限） */
+    int        n;
+    int        cap;
+    int        cur;
 } focus_list_t;
 
 typedef void (*activate_fn)(lv_obj_t *obj);
@@ -36,6 +34,8 @@ typedef void (*focus_edit_fn)(int dir);
 
 void focus_list_init(focus_list_t *l);
 void focus_list_add(focus_list_t *l, lv_obj_t *o);
+/* 整体替换列表内容（行控件增加/重建后调用；不改变 cur，不做 scroll_to_view） */
+void focus_list_set(focus_list_t *l, lv_obj_t *const *items, int n);
 
 /* 切页时调用：把该页的焦点列表设为活跃，并落焦到第 0 项 */
 void focus_use(focus_list_t *l);

@@ -6,6 +6,10 @@
 typedef struct {
     page_build_fn build;
     page_show_fn  on_show;
+    page_hide_fn  on_hide;
+    page_back_fn  on_back;
+    page_swipe_fn on_swipe;
+    page_lock_fn  on_lock;
     lv_obj_t     *root;
 } page_slot_t;
 
@@ -19,6 +23,44 @@ void page_register(wac_page_id_t id, page_build_fn build, page_show_fn on_show)
     if (id < 0 || id >= WAC_PAGE_COUNT) return;
     s_slots[id].build   = build;
     s_slots[id].on_show = on_show;
+}
+
+void page_set_hide(wac_page_id_t id, page_hide_fn fn)
+{
+    if (id >= 0 && id < WAC_PAGE_COUNT) s_slots[id].on_hide = fn;
+}
+
+void page_set_back(wac_page_id_t id, page_back_fn fn)
+{
+    if (id >= 0 && id < WAC_PAGE_COUNT) s_slots[id].on_back = fn;
+}
+
+void page_set_swipe(wac_page_id_t id, page_swipe_fn fn)
+{
+    if (id >= 0 && id < WAC_PAGE_COUNT) s_slots[id].on_swipe = fn;
+}
+
+void page_set_lock(wac_page_id_t id, page_lock_fn fn)
+{
+    if (id >= 0 && id < WAC_PAGE_COUNT) s_slots[id].on_lock = fn;
+}
+
+bool page_back(void)
+{
+    page_slot_t *p = &s_slots[s_cur];
+    return p->on_back ? p->on_back() : false;
+}
+
+bool page_swipe(int dir)
+{
+    page_slot_t *p = &s_slots[s_cur];
+    return p->on_swipe ? p->on_swipe(dir) : false;
+}
+
+bool page_ring_locked(void)
+{
+    page_slot_t *p = &s_slots[s_cur];
+    return p->on_lock ? p->on_lock() : false;
 }
 
 lv_obj_t *page_root(wac_page_id_t id)
@@ -62,6 +104,7 @@ void page_show(wac_page_id_t id)
     if (s_cur != id) {
         lv_obj_t *old = s_slots[s_cur].root;
         if (old) lv_obj_add_flag(old, LV_OBJ_FLAG_HIDDEN);
+        if (s_slots[s_cur].on_hide) s_slots[s_cur].on_hide();
     }
     s_cur = id;
     lv_obj_remove_flag(root, LV_OBJ_FLAG_HIDDEN);
@@ -133,6 +176,7 @@ void page_init(void)
 {
     page_clock_register();
     page_player_register();
+    page_playlist_register();
     page_settings_register();
 
     s_depth     = 0;

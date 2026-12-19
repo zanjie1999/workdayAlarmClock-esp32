@@ -8,3 +8,6 @@ void app_cmd_init();
 
 // 一条命令（不带换行），任意任务可调
 void app_cmd_feed(const char *line);
+
+// 设备状态 JSON（对应 Go command.Status()：/sysinfo 接口和 sysinfo 命令共用）
+String app_sysinfo_json();

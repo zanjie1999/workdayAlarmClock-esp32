@@ -19,6 +19,7 @@
 #include "app_bus.h"
 #include "app_common.h"
 #include "app_config.h"
+#include "app_music.h"
 #include "app_net.h"
 #include "app_wyy.h"
 #include "autoplay.h"
@@ -136,6 +137,15 @@ struct PlayerState {
     uint32_t alarm_deadline = 0;  // millis，0 = 无
     uint32_t stop_deadline = 0;
     SongList playlist;
+    // 与 playlist 同下标一一对应的歌名，没名字的位置是空串（Go 的 PlayNames）
+    std::vector<String> names;
+    // 待播放列表版本 / 本版已从头弹掉的条数（playlist[0] 的绝对下标）/ 当前播放曲的绝对下标
+    int queue_rev = 0;
+    int queue_base = 0;
+    int queue_cur_idx = -1;
+    // 私人FM：当前是不是无限续播，以及闹钟场景下取不到下一批时要不要放兜底曲
+    bool is_fm = false;
+    bool fm_alarm_fallback = false;
 };
 
 static PlayerState s;
@@ -156,12 +166,14 @@ enum {
     CMD_PAUSE,
     CMD_RESUME,
     CMD_NEXT,
+    CMD_NEXT_N,
     CMD_PREV,
     CMD_ONKEY,
     CMD_PLAY_URL,
     CMD_PLAY_PLAYLIST,
     CMD_PLAY_MUSIC,
     CMD_PLAY_MUSIC_LIST,
+    CMD_PLAY_SEARCH,
     CMD_PLAY_ALARM,
     CMD_VOL_SET,
     CMD_VOL_UP,
@@ -181,6 +193,13 @@ struct Cmd {
 struct Job {
     String url;
     uint32_t gen;
+};
+
+// CMD_PLAY_SEARCH 的调用方上下文：ctrl 任务把结果写回来，调用方轮询 done
+struct SearchCtx {
+    String keyword;
+    String result;
+    volatile bool done = false;
 };
 
 static void post(int type, const String &s = String(), int ival = 0,
@@ -308,10 +327,85 @@ static void set_status(const String &t)
     s_status_gen.fetch_add(1, std::memory_order_release);
 }
 
+// ---------------------------------------------------------------- 待播放列表内部
+//
+// 对齐 Go 的 queueReplace / queuePopFront / queueNamesAligned / queueFirst / queueTotal。
+// 所有函数都要求已持有 s_mu（PLock）。
+
+static int queue_total_locked() { return s.queue_base + s.playlist.n; }
+
+static int queue_first_locked()
+{
+    if (s.queue_cur_idx >= 0 && s.queue_cur_idx < queue_total_locked()) return s.queue_cur_idx;
+    return s.queue_base;
+}
+
+// names 和 playlist 等长，没名字的位置填空串
+static void queue_names_aligned_locked()
+{
+    while ((int)s.names.size() < s.playlist.n) s.names.push_back(String());
+    while ((int)s.names.size() > s.playlist.n) s.names.pop_back();
+}
+
+// 整表替换：换歌单/搜索/闹钟设表/清空/重排都走这里，版本 +1，下标从头算
+// names 与 ids 对不上就整批填空，交给按 id 批量查名
+static void queue_replace_locked(SongList &ids, const std::vector<String> &names)
+{
+    s.playlist.swap(ids);
+    s.names.clear();
+    s.names.resize(s.playlist.n);
+    if ((int)names.size() == s.playlist.n) s.names = names;
+    s.queue_rev++;
+    s.queue_base = 0;
+    s.queue_cur_idx = -1;
+}
+
+// 从头弹掉一首并推进绝对下标，返回被弹的 id 和名字
+static void queue_pop_front_locked(String *id, String *name)
+{
+    queue_names_aligned_locked();
+    *id = s.playlist.at(0);
+    *name = s.names.empty() ? String() : s.names[0];
+    s.playlist.remove_front(1);
+    if (!s.names.empty()) s.names.erase(s.names.begin());
+    s.queue_base++;
+}
+
+// 清掉私人FM续播状态，切到普通播放时一定要调用
+static void clear_fm_locked()
+{
+    s.is_fm = false;
+    s.fm_alarm_fallback = false;
+}
+
+// 私人FM放完一批再取一批，追加到当前列表尾部，不打断正在播的歌。
+// 网络请求在锁外做（否则 /status 这类只读接口会被卡住），只在追加时加锁。
+static bool load_fm_batch()
+{
+    std::vector<String> ids, names;
+    String err;
+    if (!music_fm_playlist(&ids, &names, &err)) {
+        ALOG("player", "获取私人FM下一批失败: %s", err.c_str());
+        return false;
+    }
+    if (ids.empty()) {
+        ALOG("player", "私人FM下一批为空");
+        return false;
+    }
+    PLock lk;
+    queue_names_aligned_locked();
+    for (size_t i = 0; i < ids.size(); i++) {
+        s.playlist.push(ids[i]);
+        // 名字列表永远和 id 列表等长，这一批对不齐就整批填空交给按 id 批量查名
+        s.names.push_back(names.size() == ids.size() ? names[i] : String());
+    }
+    return true;
+}
+
 // 曲名查不到就退回老文案（Go echoSong）
 static void echo_song(const String &id, const String &fallback)
 {
-    String name = wyy_song_name(id);
+    String name = music_song_name(id);
     if (name.isEmpty()) name = fallback;
     {
         PLock lk;
@@ -631,6 +725,12 @@ static void do_stop()
         s.now_id = "";
         s.playlist_id = "";
         s.playlist.clear();
+        s.names.clear();
+        // 待播放列表清空算新的一版
+        s.queue_rev++;
+        s.queue_base = 0;
+        s.queue_cur_idx = -1;
+        clear_fm_locked();
         s.stop = true;
         s.paused = false;
         s.start_unix = 0;
@@ -716,12 +816,32 @@ static void ctrl_next(bool from_done)
             do_stop();
             return;
         }
+        // 私人FM这一批都取出来播了，再取下一批；取不到就按普通列表结束/兜底
+        {
+            bool need_fm = false;
+            {
+                PLock lk;
+                need_fm = s.is_fm && s.playlist.empty();
+            }
+            if (need_fm) {
+                if (!load_fm_batch()) {
+                    PLock lk;
+                    if (s.alarm && s.fm_alarm_fallback) {
+                        s.loop = true;
+                        const String fb = cfg_music_fallback_path();
+                        if (fb.length()) s.playlist.push(fb);
+                        s.fm_alarm_fallback = false;
+                    }
+                    clear_fm_locked();
+                }
+            }
+        }
         if (alarm && nowid.length()) {
             ALOG("player", "闹钟记录 %s", nowid.c_str());
             cfg_mark_played(nowid);
         }
 
-        String item;
+        String item, item_name;
         int left = 0;
         bool empty;
         {
@@ -730,8 +850,9 @@ static void ctrl_next(bool from_done)
             if (mode == PLAYER_LOOP_SHUFFLE && s.playlist.n > 1) s.playlist.shuffle();
             empty = s.playlist.empty();
             if (!empty) {
-                item = s.playlist.at(0);
-                s.playlist.remove_front(1);
+                // 弹掉的这首就是新的当前曲，绝对下标是 queue_base-1
+                queue_pop_front_locked(&item, &item_name);
+                s.queue_cur_idx = s.queue_base - 1;
                 left = s.playlist.n;
             }
         }
@@ -750,16 +871,18 @@ static void ctrl_next(bool from_done)
             {
                 PLock lk;
                 s.name = name_of_source(item);
+                // 直链也记 id，列表里"当前播放"那行才有东西可显示（Go：NowId = now）
+                if (item.startsWith("http")) s.now_id = item;
             }
             s_name_gen.fetch_add(1, std::memory_order_release);
             send_ev("ECHO " + name_of_source(item));
             return;
         }
 
-        send_ev("SONGID " + item);
+        send_ev("SONGID " + item + " " + music_api());
         String url;
         uint32_t dur = 0;
-        if (wyy_music_path(item, &url, &dur)) {  // 缓存命中放本地，否则下载进缓存
+        if (music_url(item, &url, &dur)) {  // 缓存命中放本地，否则下载进缓存
             set_status(url);  // Go：返回拿到的播放地址
             s_pending_dur.store(dur);
             ctrl_start(url);
@@ -767,11 +890,86 @@ static void ctrl_next(bool from_done)
                 PLock lk;
                 s.now_id = item;
             }
-            echo_song(item, fallback);
+            // 名字优先用队列自带的，没有再查（Go：nowName 非空时直接用）
+            if (item_name.length()) {
+                PLock lk;
+                s.name = item_name;
+                s_name_gen.fetch_add(1, std::memory_order_release);
+                send_ev("ECHO " + item_name);
+            } else {
+                echo_song(item, fallback);
+            }
             return;
         }
         ALOG("player", "取不到播放地址，试下一首: %s", item.c_str());
     }
+}
+
+// 连按 next 时一次跳 n 首：中间 n-1 首直接弹出列表，不查地址不播放，最后一首走 ctrl_next
+static void ctrl_next_n(int n)
+{
+    if (n < 2) {
+        ctrl_next(false);
+        return;
+    }
+    bool loop;
+    {
+        PLock lk;
+        loop = s.loop;
+    }
+    if (loop) {
+        // 单曲循环没有下一首，跳多少都是这首
+        ctrl_next(false);
+        return;
+    }
+    // 跳过的歌没真正播放，不记入闹钟的已播记录
+    {
+        PLock lk;
+        for (int i = 0; i < n - 1 && !s.playlist.empty(); i++) {
+            String id, name;
+            queue_pop_front_locked(&id, &name);
+            s.queue_cur_idx = s.queue_base - 1;
+        }
+    }
+    ctrl_next(false);
+}
+
+// 搜索歌曲并播放：第一页结果整个塞进播放列表，从第一首开始放，
+// 前面几首要是 VIP 没版权，ctrl_next 拿不到地址会自己顺延到下一首
+static String ctrl_play_search(const String &keyword)
+{
+    std::vector<String> ids, names;
+    String err;
+    if (!music_search(keyword, &ids, &names, &err)) {
+        ALOG("player", "搜索歌曲出错: %s", err.c_str());
+        return "搜索失败: " + err;
+    }
+    // 搜索结果按顺序播，不做单曲循环也不走私人FM续播
+    SongList list;
+    for (size_t i = 0; i < ids.size(); i++) list.push(ids[i]);
+    // 名字列表和 id 列表对不齐就整批不填，后面按 id 批量查歌名
+    if (names.size() != ids.size()) names.clear();
+    {
+        PLock lk;
+        s.prev_rdm = false;
+        s.loop = false;
+        s.loop_mode = PLAYER_LOOP_SEQUENTIAL;
+        clear_fm_locked();
+        s.playlist_id = "";
+        queue_replace_locked(list, names);
+    }
+    ctrl_next(false);
+    // 前面几首可能都因为 VIP/没版权拿不到地址，播到的是第几首以播放器的状态为准
+    String name;
+    bool stopped;
+    {
+        PLock lk;
+        name = s.name;
+        stopped = s.stop;
+    }
+    if (name.length()) return "开始播放 " + name;
+    if (stopped) return "搜索结果都放不了";
+    return "开始播放搜索结果";
 }
 
 static void ctrl_play_playlist(const String &id, bool random)
@@ -782,10 +980,10 @@ static void ctrl_play_playlist(const String &id, bool random)
         s.loop = false;
         s.loop_mode = PLAYER_LOOP_SEQUENTIAL;
         s.playlist_id = id;
-        s.playlist.clear();
     }
 
     SongList ids;
+    std::vector<String> names;
     String name;
 
     if (id.startsWith("/") || id.startsWith("./") || id.startsWith("../")) {
@@ -793,9 +991,26 @@ static void ctrl_play_playlist(const String &id, bool random)
         name = name_of_source(id);
         ALOG("player", "本地歌单 %s 共 %d 个文件", id.c_str(), ids.n);
     } else {
-        std::vector<String> v;
-        if (wyy_playlist(id, &v, &name)) {
-            for (size_t i = 0; i < v.size(); i++) ids.push(v[i]);
+        // 私人FM是无限列表，每次只取一批，不走普通歌单缓存
+        const bool fm = music_is_fm_id(id);
+        std::vector<String> vids;
+        if (fm) {
+            String err;
+            if (music_fm_playlist(&vids, &names, &err)) {
+                for (size_t i = 0; i < vids.size(); i++) ids.push(vids[i]);
+                name = "私人FM";
+            } else {
+                ALOG("player", "获取私人FM失败: %s", err.c_str());
+                name = "无法播放";
+            }
+        } else {
+            bool from_cache = false;
+            if (music_playlist(id, &vids, &names, &name, &from_cache)) {
+                for (size_t i = 0; i < vids.size(); i++) ids.push(vids[i]);
+                if (from_cache) names.clear();
+            } else {
+                name = "无法播放";
+            }
         }
         ALOG("player", "歌单 %s (%s) 共 %d 首", id.c_str(), name.c_str(), ids.n);
     }
@@ -806,13 +1021,25 @@ static void ctrl_play_playlist(const String &id, bool random)
         do_stop();
         return;
     }
-    if (random) ids.shuffle();
+    // 打乱歌单，名字列表和 id 列表在同一个 swap 里同步换位，保证同下标对应
+    if (random) {
+        for (int i = ids.n - 1; i > 0; i--) {
+            const int j = (int)(esp_random() % (uint32_t)(i + 1));
+            char *t = ids.v[i];
+            ids.v[i] = ids.v[j];
+            ids.v[j] = t;
+            if ((int)names.size() == ids.n) std::swap(names[i], names[j]);
+        }
+    }
 
     set_status(name);  // Go：PlayNePlaylist 返回歌单名
 
     {
         PLock lk;
-        s.playlist.swap(ids);
+        s.is_fm = music_is_fm_id(id);
+        queue_replace_locked(ids, names);
+        // 第一批都没拿到就别续播了，走原来的停止/兜底
+        if (s.is_fm && s.playlist.empty()) clear_fm_locked();
     }
     ctrl_next(false);
 }
@@ -824,13 +1051,16 @@ static void ctrl_play_music(const String &id)
         s.prev_rdm = true;
         s.loop = false;
         s.loop_mode = PLAYER_LOOP_SEQUENTIAL;
+        clear_fm_locked();
+        // 单曲不是从待播放队列里弹出来的，列表里不把它当当前项
+        s.queue_cur_idx = -1;
     }
-    send_ev("SONGID " + id);
+    send_ev("SONGID " + id + " " + music_api());
     echo_song(id, "正在播放");
 
     String url;
     uint32_t dur = 0;
-    if (!wyy_music_path(id, &url, &dur)) {  // 缓存命中放本地，否则下载进缓存
+    if (!music_url(id, &url, &dur)) {  // 缓存命中放本地，否则下载进缓存
         ALOG("player", "播放歌曲失败: %s", id.c_str());
         return;
     }
@@ -850,15 +1080,15 @@ static void ctrl_play_music_list(const std::vector<String> &ids, const String &p
         s.prev_rdm = true;
         s.loop = false;
         s.loop_mode = PLAYER_LOOP_SEQUENTIAL;
+        clear_fm_locked();
         s.playlist_id = pid;
-        s.playlist.clear();
     }
     SongList list;
     for (size_t i = 0; i < ids.size(); i++) list.push(ids[i]);
     if (random) list.shuffle();
     {
         PLock lk;
-        s.playlist.swap(list);
+        queue_replace_locked(list, std::vector<String>());
     }
     ctrl_next(false);
 }
@@ -886,7 +1116,21 @@ static void ctrl_prev()
             s.now_url = "";
             s.prev_url = "";
             s.now_id = "";
-            s.playlist.shuffle();
+            queue_names_aligned_locked();
+            // 名字列表和 id 列表在同一个 swap 里同步换位
+            for (int i = s.playlist.n - 1; i > 0; i--) {
+                const int j = (int)(esp_random() % (uint32_t)(i + 1));
+                char *t = s.playlist.v[i];
+                s.playlist.v[i] = s.playlist.v[j];
+                s.playlist.v[j] = t;
+                std::swap(s.names[i], s.names[j]);
+            }
+            // 打乱是整表变化，算全新一版，下标从头开始
+            SongList ids;
+            ids.swap(s.playlist);
+            std::vector<String> names;
+            names.swap(s.names);
+            queue_replace_locked(ids, names);
         }
         ctrl_next(false);
         return;
@@ -897,18 +1141,27 @@ static void ctrl_prev()
         echo_song(prev_id, "上一首");
         {
             PLock lk;
-            if (s.playlist.empty()) {
-                s.playlist.push(now_url);
-            } else if (now_id.length()) {
-                s.playlist.insert_front(now_id);
+            String back_name = s.name;
+            // 正在播的这首放回待播放列表最前面（绝对下标不变），上一首成为当前曲（下标再 -1）
+            String back_id = now_url;
+            if (now_id.length()) back_id = now_id;
+            s.playlist.insert_front(back_id);
+            queue_names_aligned_locked();
+            s.names.insert(s.names.begin(), back_name);
+            if (s.queue_base > 0) {
+                s.queue_base--;
+                s.queue_cur_idx = s.queue_base - 1;
             } else {
-                s.playlist.insert_front(now_url);
+                s.queue_cur_idx = -1;
             }
             s.now_url = "";
             s.now_id = "";
         }
-        if (prev_id.length()) send_ev("SONGID " + prev_id);
+        if (prev_id.length()) send_ev("SONGID " + prev_id + " " + music_api());
         ctrl_start(prev_url);
+        // 上一首现在是当前播放曲（echo_song 已经设好 name），now_id 也跟它对齐
+        PLock lk;
+        s.now_id = prev_id;
         return;
     }
 
@@ -926,6 +1179,9 @@ static void ctrl_prev()
         s.now_id = "";
     }
     if (def.startsWith("http")) {
+        // 直链播放不是从待播放队列里弹出来的
+        PLock lk;
+        s.queue_cur_idx = -1;
         ctrl_start(def);
     } else {
         ctrl_play_playlist(def, false);
@@ -1033,7 +1289,11 @@ static void ctrl_play_alarm()
         s.loop_mode = PLAYER_LOOP_SEQUENTIAL;
         s.prev_rdm = false;
         s.playlist_id = pid;
-        s.playlist.clear();
+        SongList empty;
+        queue_replace_locked(empty, std::vector<String>());
+        const bool fm = music_is_fm_id(pid);
+        s.is_fm = fm;
+        s.fm_alarm_fallback = fm;
         ++s.gen;  // 打断正在放的东西
         s_gen_live.store(s.gen);
     }
@@ -1051,9 +1311,11 @@ static void ctrl_play_alarm()
     ALOG("player", "闹钟开始，音量 %d，最长 %.1f 分钟", vol, mins);
 
     SongList list;
+    std::vector<String> names;
     bool loop = false;
     String label;
-    if (!autoplay_alarm_build(&list, &loop, &label) || list.empty()) {
+    const bool fm = music_is_fm_id(pid);
+    if (!autoplay_alarm_build(&list, &names, &loop, &label, pid, fm) || list.empty()) {
         ALOG("player", "闹钟没有可放的歌");
         do_stop();
         return;
@@ -1062,8 +1324,10 @@ static void ctrl_play_alarm()
 
     {
         PLock lk;
-        s.playlist.swap(list);
+        queue_replace_locked(list, names);
         s.loop = loop;
+        // 配的是 URL / 本地兜底时不是私人FM
+        if (loop) clear_fm_locked();
     }
     ctrl_next(false);
 }
@@ -1097,6 +1361,7 @@ static void handle_cmd(Cmd *c)
         case CMD_PAUSE: ctrl_pause(); break;
         case CMD_RESUME: ctrl_resume(); break;
         case CMD_NEXT: ctrl_next(false); break;
+        case CMD_NEXT_N: ctrl_next_n(c->ival); break;
         case CMD_PREV: ctrl_prev(); break;
         case CMD_ONKEY: ctrl_onkey(); break;
         case CMD_PLAY_URL: ctrl_start(c->s); break;
@@ -1116,6 +1381,13 @@ static void handle_cmd(Cmd *c)
             break;
         }
         case CMD_PLAY_ALARM: ctrl_play_alarm(); break;
+        case CMD_PLAY_SEARCH: {
+            // ival 是调用方（player_play_search）给的上下文指针
+            auto *ctx = (SearchCtx *)(intptr_t)c->ival;
+            ctx->result = ctrl_play_search(ctx->keyword);
+            ctx->done = true;
+            break;
+        }
         case CMD_VOL_SET: apply_volume(c->ival, true); break;
         case CMD_VOL_UP: app_bus_event("VOLP"); vol_step_hw(+1); break;
         case CMD_VOL_DOWN: app_bus_event("VOLM"); vol_step_hw(-1); break;
@@ -1211,12 +1483,36 @@ void player_stop_in(float minutes)
     post(CMD_STOP_IN, String(), sec > 0 ? sec : 0);
 }
 void player_next() { post(CMD_NEXT); }
+void player_next_n(int n) { post(CMD_NEXT_N, String(), n > 1 ? n : 1); }
 void player_prev() { post(CMD_PREV); }
 void player_onkey() { post(CMD_ONKEY); }
 void player_play_url(const String &url) { post(CMD_PLAY_URL, url); }
 void player_play_playlist(const String &id, bool random) { post(CMD_PLAY_PLAYLIST, id, random ? 1 : 0); }
 void player_play_music(const String &id) { post(CMD_PLAY_MUSIC, id); }
 void player_play_alarm() { post(CMD_PLAY_ALARM); }
+
+// 搜索并播放：Go 的 PlaySearch 是同步的（返回语义文案给 shell / HTTP）。
+// 这里把整段放到 ctrl 任务里跑，调用方等它完成再读文案，避免和 ctrl 任务抢状态。
+String player_play_search(const String &keyword)
+{
+    if (!s_cq) return String("播放器未就绪");
+    auto *ctx = new SearchCtx();
+    ctx->keyword = keyword;
+    // 复用命令队列：ctrl 任务看到 CMD_PLAY_SEARCH 时执行并把结果写回
+    Cmd *c = new Cmd();
+    c->type = CMD_PLAY_SEARCH;
+    c->ival = (int)(intptr_t)ctx;
+    if (xQueueSend(s_cq, &c, pdMS_TO_TICKS(2000)) != pdTRUE) {
+        delete c;
+        delete ctx;
+        return String("播放器忙");
+    }
+    const uint32_t t0 = millis();
+    while (!ctx->done && millis() - t0 < 20000) vTaskDelay(pdMS_TO_TICKS(20));
+    String r = ctx->done ? ctx->result : String("搜索超时");
+    delete ctx;
+    return r;
+}
 
 // /playmusiclist POST：整个 id 列表进队列
 void player_play_music_list(const std::vector<String> &ids, const String &playlist_id, bool random)
@@ -1375,4 +1671,180 @@ void player_skip_alarm_add(int delta)
 uint32_t player_pos_ms_atomic(void)
 {
     return s_pos_ms.load();  // 已解码毫秒（原子）：诊断解码速率用
+}
+
+// ---------------------------------------------------------------- 待播放列表对外接口
+//
+// 对齐 Go 的 QueuePage / QueueJump / QueueState。读取都是短暂加锁；
+// 批量查名的网络请求在锁外做（Go 用 goroutine，这里由调用方任务承担等待）。
+
+int player_queue_rev()
+{
+    if (!s_mu) return 0;
+    PLock lk;
+    return s.queue_rev;
+}
+
+int player_queue_first()
+{
+    if (!s_mu) return 0;
+    PLock lk;
+    return queue_first_locked();
+}
+
+int player_queue_total()
+{
+    if (!s_mu) return 0;
+    PLock lk;
+    return queue_total_locked();
+}
+
+int player_queue_cur_index()
+{
+    if (!s_mu) return -1;
+    PLock lk;
+    return s.queue_cur_idx;
+}
+
+void player_queue_clear_current()
+{
+    if (!s_mu) return;
+    PLock lk;
+    s.queue_cur_idx = -1;
+}
+
+bool player_is_fm()
+{
+    if (!s_mu) return false;
+    PLock lk;
+    return s.is_fm;
+}
+
+void player_clear_fm()
+{
+    if (!s_mu) return;
+    PLock lk;
+    clear_fm_locked();
+}
+
+// 取绝对下标从 start 开始、最多一页的行。缺的名字当场按 15 个一批批量查（只等一次接口）
+static PlayerQueueSnap queue_page_at(int start, bool resolve)
+{
+    PlayerQueueSnap snap;
+    std::vector<String> missing;
+
+    {
+        PLock lk;
+        queue_names_aligned_locked();
+        snap.rev = s.queue_rev;
+        snap.first = queue_first_locked();
+        snap.total = queue_total_locked();
+        if (start < snap.first) start = snap.first;
+        const int end = (start + kMusicSongNameBatch < snap.total) ? (start + kMusicSongNameBatch) : snap.total;
+        if (start < end) {
+            for (int idx = start; idx < end; idx++) {
+                PlayerQueueItem it;
+                it.index = idx;
+                if (s.queue_cur_idx >= 0 && idx == s.queue_cur_idx) {
+                    // 当前播放项已经被弹出 playlist，直接用正在播放的 now_id / name
+                    it.id = s.now_id;
+                    it.name = s.name;
+                    if (!it.name.length()) {
+                        it.name = music_cached_song_name(it.id);
+                        if (it.name.length()) s.name = it.name;
+                    }
+                } else {
+                    const int i = idx - s.queue_base;
+                    if (i < 0 || i >= s.playlist.n) continue;
+                    it.id = s.playlist.at(i);
+                    it.name = (i < (int)s.names.size()) ? s.names[i] : String();
+                    if (!it.name.length()) it.name = music_cached_song_name(it.id);
+                }
+                if (!it.name.length() && resolve && it.id.length() && !looks_like_source(it.id))
+                    missing.push_back(it.id);
+                snap.items.push_back(it);
+            }
+        }
+    }
+
+    if (!missing.empty()) {
+        const std::map<String, String> got = music_song_names(missing);
+        PLock lk;
+        for (size_t k = 0; k < snap.items.size(); k++) {
+            PlayerQueueItem &it = snap.items[k];
+            if (it.name.length()) continue;
+            const auto f = got.find(it.id);
+            if (f == got.end() || !f->second.length()) continue;
+            it.name = f->second;
+            if (s.queue_cur_idx >= 0 && it.index == s.queue_cur_idx && s.now_id == it.id) {
+                s.name = it.name;
+            }
+        }
+    }
+    return snap;
+}
+
+// 浏览器 HTTP 分页：page 由浏览器自己维护（从 0 开始），每次固定回一页 15 条。
+// rev 对不上就忽略 page，直接回最新第一页并带新 rev。
+PlayerQueueSnap player_queue_page(int rev, int page)
+{
+    if (!s_mu) return PlayerQueueSnap();
+    if (page < 0) page = 0;
+    if (rev != 0 && rev != player_queue_rev()) page = 0;
+
+    // 私人FM预读：剩余不足 2 首就提前取下一批，列表里始终有东西可翻（Go 提交 fb148df）
+    bool fm_low = false;
+    {
+        PLock lk;
+        fm_low = s.is_fm && queue_total_locked() - queue_first_locked() < 2;
+    }
+    if (fm_low) load_fm_batch();
+
+    const int first = player_queue_first();
+    return queue_page_at(first + page * kMusicSongNameBatch, true);
+}
+
+// 私人FM预读（外壳管道 qlist 用）：当前是 FM 且剩余不足 2 首就取下一批追加到尾部
+void player_queue_fm_prefetch()
+{
+    if (!s_mu) return;
+    bool fm_low = false;
+    {
+        PLock lk;
+        fm_low = s.is_fm && queue_total_locked() - queue_first_locked() < 2;
+    }
+    if (fm_low) load_fm_batch();
+}
+
+// 外壳管道用：从绝对下标 start 开始取一页（start<0 表示最新第一页）
+PlayerQueueSnap player_queue_page_from(int start)
+{
+    if (!s_mu) return PlayerQueueSnap();
+    if (start < 0) start = player_queue_first();
+    return queue_page_at(start, true);
+}
+
+// 点了待播放列表里绝对下标 index 的那一行：校验版本和下标后跳过前面的歌，直接播这首
+bool player_queue_jump(int rev, int index)
+{
+    if (!s_mu) return false;
+    {
+        PLock lk;
+        if (rev != s.queue_rev) return false;
+        if (index == s.queue_cur_idx) return true;  // 点的就是当前正在播的那首
+        if (index < s.queue_base || index >= queue_total_locked()) return false;
+        const int skip = index - s.queue_base;
+        for (int i = 0; i < skip; i++) {
+            String id, name;
+            queue_pop_front_locked(&id, &name);
+            s.queue_cur_idx = s.queue_base - 1;
+        }
+        s.loop_mode = PLAYER_LOOP_SEQUENTIAL;
+    }
+    // 跳转由 ctrl 任务执行（和按键 next 同一条路径），调用方等它完成
+    const uint32_t gen0 = player_status_gen();
+    post(CMD_NEXT);
+    const uint32_t t0 = millis();
+    while (millis() - t0 < 4000 && player_status_gen() == gen0) vTaskDelay(pdMS_TO_TICKS(20));
+    return true;
 }

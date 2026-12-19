@@ -21,8 +21,11 @@
 #include <LittleFS.h>
 #include <time.h>
 
+#include "../app/alarm.h"
 #include "../app/app_cmd.h"
+#include "../app/app_common.h"
 #include "../app/app_config.h"
+#include "../app/app_music.h"
 #include "../app/app_net.h"
 #include "../app/player.h"
 
@@ -293,13 +296,32 @@ static esp_err_t h_status(httpd_req_t *req)
     js += "\",\"nowPlaying\":\"";
     json_esc_append(js, now_playing);
     js += "\"";
+    // 首页按当前平台拼正在播放歌曲的跳转链接
+    String music_api;
+    {
+        CfgLock lk;
+        music_api = g_cfg.musicApi;
+    }
+    js += ",\"musicApi\":\"";
+    json_esc_append(js, music_api);
+    js += "\"";
+    js += ",\"volume\":";
+    js += vol;
     js += ",\"startUnix\":";
     js += (unsigned long)start_unix;
     js += ",\"stopUnix\":";
     js += (stop_sec > 0) ? String((long)time(nullptr) + stop_sec) : String("0");
     js += ",\"skipAlarm\":";
     js += player_skip_alarm();
+    // 今天是不是工作日，法定节假日和调休已经算进去，闹钟按它决定响不响
+    js += ",\"isWorkDay\":";
+    js += alarm_is_workday() ? "true" : "false";
     js += ",\"isApp\":false";              // 固件不是 Android App
+    // 待播放列表版本和当前播放下标：index 展开列表时据此判断要不要重拉
+    js += ",\"queueRev\":";
+    js += player_queue_rev();
+    js += ",\"queueIdx\":";
+    js += player_queue_cur_index();
     js += ",\"version\":\"";
     js += "esp32-";
     js += __DATE__;
@@ -394,6 +416,9 @@ static esp_err_t h_play(httpd_req_t *req)
         loop_single = (loop_mode == PLAYER_LOOP_SINGLE);
     }
     player_set_loop_mode(loop_mode);
+    // 直接播 URL：清掉私人FM续播状态；直链不是从待播放队列弹出来的，不当当前项
+    player_clear_fm();
+    player_queue_clear_current();
     player_play_url(String(url));
 
     String body = "<h2>播放";
@@ -608,6 +633,72 @@ static esp_err_t h_dispatch(httpd_req_t *req)
         return send_html_raw(req, String("<h2>定时停止已取消</h2>") + JS2HOME);
     }
 
+    // 搜索歌曲并播放：第一页结果整个当播放列表，从第一首开始放（Go 的 /search）
+    if (!strcmp(uri, "/search")) {
+        char q[192];
+        if (!query_get(req, "q", q, sizeof q) || !appstr::trim(String(q)).length())
+            return send_html_raw(req, String("<h1>keyword is empty</h1>") + JS2HOME);
+        const String msg = player_play_search(q);
+        log_req("GET", uri, 200);
+        return send_html_raw(req, String("<h1>") + msg + "</h1>" + JS2HOME);
+    }
+
+    // 收藏当前正在播放的歌曲，返回提示后自动返回上一页（Go 的 /like）
+    if (!strcmp(uri, "/like")) {
+        const String id = player_now_id();
+        String text;
+        if (!id.length()) {
+            text = player_now_url().length() ? "当前播放的是本地文件或外部链接，无法收藏"
+                                             : "当前没有正在播放的歌曲";
+        } else {
+            String err;
+            if (!music_like(id, player_now_playing(), &err)) text = "收藏失败：" + err;
+            else text = "收藏成功";
+        }
+        log_req("GET", uri, 200);
+        return send_html_raw(req, String("<h1>") + text + "</h1>" + JS2HOME);
+    }
+
+    // 待播放列表分页：page 由浏览器自己维护（从 0 开始），每次固定回 15 条（Go 的 /api/queue）
+    if (!strcmp(uri, "/api/queue")) {
+        char rv[12], pg[12];
+        int rev = (query_get(req, "rev", rv, sizeof rv) && rv[0]) ? atoi(rv) : 0;
+        int page = (query_get(req, "page", pg, sizeof pg) && pg[0]) ? atoi(pg) : 0;
+        const PlayerQueueSnap snap = player_queue_page(rev, page);
+
+        String js;
+        js.reserve(256 + snap.items.size() * 48);
+        js += "{\"rev\":";
+        js += snap.rev;
+        js += ",\"first\":";
+        js += snap.first;
+        js += ",\"total\":";
+        js += snap.total;
+        js += ",\"items\":[";
+        for (size_t i = 0; i < snap.items.size(); i++) {
+            if (i) js += ',';
+            js += "{\"index\":";
+            js += snap.items[i].index;
+            js += ",\"id\":\"";
+            json_esc_append(js, snap.items[i].id);
+            js += "\",\"name\":\"";
+            json_esc_append(js, snap.items[i].name);
+            js += "\"}";
+        }
+        js += "]}";
+        esp_err_t e = send_json_raw(req, "200 OK", js.c_str(), js.length());
+        log_req("GET", uri, 200);
+        return e;
+    }
+
+    // 设备状态（Go 的 /sysinfo，同小智 MCP 的 self.get_device_status）
+    if (!strcmp(uri, "/sysinfo")) {
+        const String js = app_sysinfo_json();
+        esp_err_t e = send_json_raw(req, "200 OK", js.c_str(), js.length());
+        log_req("GET", uri, 200);
+        return e;
+    }
+
     // 其余 GET 一律当静态文件：/index.html -> www_find("index.html")
     // 页面里的样式表写的是 /static/style.css（沿用 Go 版的目录），
     // 内嵌数组只有文件名，所以把 static/ 前缀去掉再查。
@@ -629,11 +720,59 @@ static esp_err_t h_dispatch(httpd_req_t *req)
     return e;
 }
 
+// ---------------------------------------------------------------- POST /api/queue/jump
+//
+// body: {"rev":1,"index":5}。待播放列表点某一行跳到那首（Go 的 QueueJump）。
+// 必须在 "/*" 之前以精确路径 + POST 注册，否则会被 GET 的通配符吃掉。
+static esp_err_t h_queue_jump(httpd_req_t *req)
+{
+    char body[128] = {0};
+    int n = httpd_req_recv(req, body, sizeof(body) - 1);
+    if (n <= 0) return send_err(req, "body is empty");
+    body[n] = 0;
+
+    long rev = 0, index = -1;
+    {
+        String js(body);
+        const int pr = js.indexOf("\"rev\"");
+        const int pi = js.indexOf("\"index\"");
+        if (pr >= 0) rev = js.substring(pr + 5).toInt();
+        if (pi >= 0) index = js.substring(pi + 7).toInt();
+    }
+    if (index < 0) return send_err(req, "index is required");
+
+    const bool ok = player_queue_jump((int)rev, (int)index);
+    String out("{\"ok\":");
+    out += ok ? "true" : "false";
+    out += ",\"rev\":";
+    out += player_queue_rev();
+    out += ",\"first\":";
+    out += player_queue_first();
+    out += ",\"total\":";
+    out += player_queue_total();
+    out += "}";
+    log_req("POST", "/api/queue/jump", 200);
+    return send_json_raw(req, "200 OK", out.c_str(), out.length());
+}
+
 // ---------------------------------------------------------------- 注册
 
 esp_err_t webui_register(httpd_handle_t srv)
 {
     if (!srv) return ESP_ERR_INVALID_ARG;
+
+    // POST /api/queue/jump 精确注册（GET 的 "/*" 兜不到 POST）
+    {
+        httpd_uri_t u = {};
+        u.uri = "/api/queue/jump";
+        u.method = HTTP_POST;
+        u.handler = h_queue_jump;
+        esp_err_t e = httpd_register_uri_handler(srv, &u);
+        if (e != ESP_OK) {
+            Serial.printf("[web] 注册 /api/queue/jump 失败: %d\n", (int)e);
+            return e;
+        }
+    }
 
     // 两条都挂同一个分发函数：
     //   "/*" 兜底所有路径；

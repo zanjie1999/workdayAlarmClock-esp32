@@ -5,6 +5,8 @@
 #include "../ui/page.h"
 #include "../ui/theme.h"
 
+#include <stdlib.h>
+
 static focus_list_t *s_list;
 static activate_fn   s_act;
 
@@ -56,14 +58,52 @@ static void edit_reset(void)
 
 void focus_list_init(focus_list_t *l)
 {
+    free(l->items);
     memset(l, 0, sizeof(*l));
-    l->cur = 0;
+}
+
+static bool focus_list_reserve(focus_list_t *l, int need)
+{
+    if (need <= l->cap) return true;
+    int        ncap = l->cap ? l->cap * 2 : 8;
+    if (ncap < need) ncap = need;
+    lv_obj_t **p = (lv_obj_t **)realloc(l->items, (size_t)ncap * sizeof(lv_obj_t *));
+    if (!p) return false;
+    l->items = p;
+    l->cap   = ncap;
+    return true;
 }
 
 void focus_list_add(focus_list_t *l, lv_obj_t *o)
 {
-    if (!o || l->n >= FOCUS_MAX_ITEMS) return;
+    if (!o) return;
+    if (!focus_list_reserve(l, l->n + 1)) return;
     l->items[l->n++] = o;
+}
+
+void focus_list_set(focus_list_t *l, lv_obj_t *const *items, int n)
+{
+    if (n < 0) n = 0;
+    if (!focus_list_reserve(l, n)) return;
+
+    for (int i = 0; i < n; i++) l->items[i] = items[i];
+    l->n = n;
+    if (n <= 0) {
+        l->cur = 0;
+    }
+    else if (l->cur >= n) {
+        l->cur = n - 1;
+    }
+    else if (l->cur < 0) {
+        l->cur = 0;
+    }
+
+    if (l == s_list && l->n > 0) {
+        /* 只更新焦点/可见状态，不做 scroll_to_view（避免列表加载时自己滚） */
+        for (int i = 0; i < l->n; i++) lv_obj_remove_state(l->items[i], LV_STATE_FOCUSED);
+        lv_obj_add_state(l->items[l->cur], LV_STATE_FOCUSED);
+        vis_apply();
+    }
 }
 
 static bool item_visible(lv_obj_t *o)

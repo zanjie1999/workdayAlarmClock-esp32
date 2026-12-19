@@ -17,9 +17,25 @@ extern "C" {
 
 typedef void (*page_build_fn)(lv_obj_t *root);
 typedef void (*page_show_fn)(void);
+typedef void (*page_hide_fn)(void);
+/* 页面消费返回键：返回 true 表示这次返回已被页面内部吃掉（不再退栈） */
+typedef bool (*page_back_fn)(void);
+/* 页面消费竖向滑动（dir: +1 手指往上 / -1 往下）：返回 true 不再移焦点 */
+typedef bool (*page_swipe_fn)(int dir);
+/* 页面锁定页面环（左右滑动 / 焦点走到头也不翻页） */
+typedef bool (*page_lock_fn)(void);
 
 void page_register(wac_page_id_t id, page_build_fn build, page_show_fn on_show);
+void page_set_hide(wac_page_id_t id, page_hide_fn fn);
+void page_set_back(wac_page_id_t id, page_back_fn fn);
+void page_set_swipe(wac_page_id_t id, page_swipe_fn fn);
+void page_set_lock(wac_page_id_t id, page_lock_fn fn);
 void page_init(void);
+
+/* 当前页的返回/滑动/翻页锁钩子（keymap/swipe 调） */
+bool page_back(void);
+bool page_swipe(int dir);
+bool page_ring_locked(void);
 
 void          page_show(wac_page_id_t id);
 /* 压栈后显示（返回键用） */
@@ -39,6 +55,7 @@ void nav_home(void);
 void page_clock_register(void);
 void page_player_register(void);
 void page_settings_register(void);
+void page_playlist_register(void);
 
 /* 设置页改了选项后调用：时钟页据此重排（秒的开关会改变时钟字号） */
 void page_clock_settings_changed(void);

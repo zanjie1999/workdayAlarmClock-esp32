@@ -22,3 +22,5 @@ String alarm_list_json();
 // 强制重查工作日（对齐 Go conf.WorkDayApi：/updateCfg 改了 smallWeekDate、
 // /uploadCfg 换了配置后立刻生效）
 void alarm_workday_refresh();
+// 今天是不是工作日（法定节假日和调休已经算进去），对应 Go 的 conf.IsWorkDay
+bool alarm_is_workday();

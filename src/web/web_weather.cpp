@@ -173,9 +173,52 @@ const char *weather_text(const String &fa)
     return "";
 }
 
+// 分隔标点（Go 的 cutset "，,。；;、 \t\r\n"）。s[i] 是一个 UTF-8 字符的起点时判断它
+static bool is_alarm_sep_at(const String &s, int i)
+{
+    if (i < 0 || i >= (int)s.length()) return false;
+    const char c = s[i];
+    if (c == ',' || c == ';' || c == ' ' || c == '\t' || c == '\r' || c == '\n') return true;
+    if (i + 2 >= (int)s.length()) return false;
+    // 全角标点都是 3 字节：，(EF BC 8C) 。(E3 80 82) ；(EF BC 9B) 、(E3 80 81)
+    if ((uint8_t)c == 0xEF && (uint8_t)s[i + 1] == 0xBC &&
+        ((uint8_t)s[i + 2] == 0x8C || (uint8_t)s[i + 2] == 0x9B))
+        return true;
+    if ((uint8_t)c == 0xE3 && (uint8_t)s[i + 1] == 0x80 &&
+        ((uint8_t)s[i + 2] == 0x82 || (uint8_t)s[i + 2] == 0x81))
+        return true;
+    return false;
+}
+
+// 从位置 from 往前找最近的一个分隔标点，返回它的起始字节；找不到返回 -1
+static int alarm_last_sep(const String &s, int from)
+{
+    for (int i = from; i >= 0; i--) {
+        if (is_alarm_sep_at(s, i)) return i;
+    }
+    return -1;
+}
+
+// 两头去掉分隔标点和空白（Go 的 strings.Trim(s, cutset)）
+static String trim_alarm_seps(const String &in)
+{
+    int b = 0, e = (int)in.length();
+    while (b < e && is_alarm_sep_at(in, b)) b += (((uint8_t)in[b] & 0x80) == 0) ? 1 : 3;
+    while (e > b) {
+        // 往前找最后一个字符的起点
+        int st = e - 1;
+        while (st > b && ((uint8_t)in[st] & 0xC0) == 0x80) st--;
+        if (!is_alarm_sep_at(in, st)) break;
+        e = st;
+    }
+    return in.substring(b, e);
+}
+
 // 预警原文 -> 底部常驻短文案（逐句对齐 Go weather.go shortAlarm）
 // 输入形如 "【番禺区雷雨大风黄色预警信号】受雷雨云团影响，预计未来2-3小时我区有雷雨，
 //           并伴有6到8级阵风，番禺区气象台于1月30日23时15分发布雷雨大风黄色预警信号，请注意防御。"
+//      或 "【番禺区寒冷黄色预警信号】预计，19日受较强冷空气影响，我区日平均气温将下降至12℃以下，
+//           番禺区气象台于12月18日17时01分发布寒冷黄色预警信号，请注意防寒保暖。"
 String short_alarm(const String &s)
 {
     if (!s.length()) return "";
@@ -183,25 +226,41 @@ String short_alarm(const String &s)
     if (a < 0 || b < a + 3) return s;
     const String title = s.substring(a, b + 3);  // "【...】"（括号各 3 字节）
 
-    // 区名前 2 个字（2 个汉字 = 6 字节），后面用 "，<区名>" 定位描述结尾
-    if (b - a - 3 < 6) return s;
-    const String key = s.substring(a + 3, a + 9);
+    // 标题之后的内容，兼容有没有"预计"、正文里带不带日期等写法
+    const String rest = s.substring(b + 3);
 
-    // 发布时间："30日23时15分发布" -> "23:15"
-    const int dayIdx = s.indexOf("日");
-    const int pubIdx = s.indexOf("分发布");
+    // 发布时间：定位到"气象台（于）"，再往后找"日"，避免误取正文开头的"19日受……"
+    // 结束位置统一取"分"，兼容"分发布 / 分将……升级为 / 分继续发布"等格式
     String timePart;
-    if (dayIdx >= 0 && pubIdx >= dayIdx + 3) {
-        timePart = s.substring(dayIdx + 3, pubIdx);
-        timePart.replace("时", ":");
+    int stationIdx = rest.indexOf("气象台于");
+    if (stationIdx < 0) stationIdx = rest.indexOf("气象台");
+    if (stationIdx >= 0) {
+        const String afterStation = rest.substring(stationIdx);
+        const int d = afterStation.indexOf("日");
+        if (d >= 0) {
+            const String afterDay = afterStation.substring(d + 3);
+            const int m = afterDay.indexOf("分");
+            if (m >= 0) {
+                timePart = afterDay.substring(0, m);
+                timePart.replace("时", ":");
+            }
+        }
     }
 
-    // 描述：从"预计"到"，<区名>"之前
-    const int p = s.indexOf("预计");
-    if (p < 0) return s;
-    const int k = s.indexOf("，" + key, p);
-    if (k < 0) return s;
-    return timePart + title + s.substring(p, k);
+    // 描述：标题之后到发布单位之前；有"预计"时从"预计"开始，去掉前面的铺垫
+    int descEnd = (int)rest.length();
+    if (stationIdx >= 0) {
+        // "气象台"前面还有区域名，再往前才是分隔标点
+        descEnd = stationIdx;
+        const int sp = alarm_last_sep(rest, stationIdx - 1);
+        if (sp >= 0) descEnd = sp;
+    }
+
+    String desc = trim_alarm_seps(rest.substring(0, descEnd));
+    const int p = desc.indexOf("预计");
+    if (p > 0) desc = desc.substring(p);
+
+    return timePart + title + desc;
 }
 
 // d1.weather.com.cn（对齐 Go GetWeatherApi）：裸 HTTP，必须带 UA + Referer。
